@@ -4129,9 +4129,14 @@ int mt7915_mcu_set_csi(struct mt7915_phy *phy, u8 mode,
 		 mode, cfg, v1, v2, req.band);
 
 	if (is_valid_ether_addr(mac_addr)) {
-		dev_info(dev->mt76.dev, "CSI: MAC filter - %pM\n", mac_addr);
-		ether_addr_copy(req.mac_addr, mac_addr);
-	}
+                dev_info(dev->mt76.dev, "CSI: MAC filter Unicast ativado - %pM\n", mac_addr);
+                ether_addr_copy(req.mac_addr, mac_addr);
+        } else if (is_broadcast_ether_addr(mac_addr)) {
+                dev_info(dev->mt76.dev, "CSI: MAC filter Broadcast (Arrastao) ativado - %pM\n", mac_addr);
+                ether_addr_copy(req.mac_addr, mac_addr);
+        } else {
+                dev_info(dev->mt76.dev, "CSI: MAC invalido ou zerado, enviando sem filtro de MAC.\n");
+        }
 
 	return mt76_mcu_send_msg(&dev->mt76, MCU_EXT_CMD(CSI_CTRL), &req,
 				 sizeof(req), false);
