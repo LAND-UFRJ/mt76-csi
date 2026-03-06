@@ -726,6 +726,12 @@ mt7915_register_ext_phy(struct mt7915_dev *dev, struct mt7915_phy *phy)
 
 	INIT_LIST_HEAD(&phy->csi.csi_list);
 	spin_lock_init(&phy->csi.csi_lock);
+	INIT_LIST_HEAD(&phy->csi.static_list);
+	spin_lock_init(&phy->csi.static_lock);
+	timer_setup(&phy->csi.csi_timer, mt7915_csi_timer_callback, 0);
+	timer_setup(&phy->csi.force_timer, mt7915_force_timer_callback, 0);
+	phy->csi.timer_interval_ms = 10;
+	phy->csi.force_interval = 10;
 	mt7915_vendor_register(phy);
 
 	ret = mt7915_thermal_init(phy);
@@ -1199,8 +1205,26 @@ void mt7915_set_stream_he_caps(struct mt7915_phy *phy)
 		_ieee80211_set_sband_iftype_data(band, data, n);
 	}
 }
+static void
+mt7915_csi_timer_cleanup(struct mt7915_phy *phy)
+{
+	struct mt7915_static_dev *entry, *tmp;
+	unsigned long flags;
 
-static int mt7915_unregister_features(struct mt7915_phy *phy)
+	del_timer_sync(&phy->csi.csi_timer);
+	del_timer_sync(&phy->csi.force_timer);
+
+	spin_lock_irqsave(&phy->csi.static_lock, flags);
+	list_for_each_entry_safe(entry, tmp, &phy->csi.static_list, list) {
+		list_del(&entry->list);
+		kfree(entry);
+	}
+	phy->csi.static_count = 0;
+	spin_unlock_irqrestore(&phy->csi.static_lock, flags);
+}
+
+static int
+mt7915_unregister_features(struct mt7915_phy *phy)
 {
 	struct csi_data *c, *tmp_c;
 
@@ -1212,6 +1236,8 @@ static int mt7915_unregister_features(struct mt7915_phy *phy)
 		kfree(c);
 	}
 	spin_unlock_bh(&phy->csi.csi_lock);
+
+	mt7915_csi_timer_cleanup(phy);
 
 	return 0;
 }
@@ -1279,6 +1305,12 @@ int mt7915_register_device(struct mt7915_dev *dev)
 
 	INIT_LIST_HEAD(&dev->phy.csi.csi_list);
 	spin_lock_init(&dev->phy.csi.csi_lock);
+	INIT_LIST_HEAD(&dev->phy.csi.static_list);
+	spin_lock_init(&dev->phy.csi.static_lock);
+	timer_setup(&dev->phy.csi.csi_timer, mt7915_csi_timer_callback, 0);
+	timer_setup(&dev->phy.csi.force_timer, mt7915_force_timer_callback, 0);
+	dev->phy.csi.timer_interval_ms = 10;
+	dev->phy.csi.force_interval = 10;
 	mt7915_vendor_register(&dev->phy);
 
 	ret = mt76_register_device(&dev->mt76, true, mt76_rates,
