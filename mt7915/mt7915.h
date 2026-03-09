@@ -253,7 +253,29 @@ struct mt7915_phy {
 
 		u32 interval;
 		u32 last_record;
+		
+		/* Continuous collection */
+		struct timer_list csi_timer;
+		u32 timer_interval_ms;
+		bool timer_enabled;
+		bool timer_running;
+		
+		/* Static device list */
+		struct list_head static_list;
+		spinlock_t static_lock;
+		u32 static_count;
+		
+		/* Force mode for raw collection */
+		bool force_mode;
+		u32 force_interval;
+		struct timer_list force_timer;
 	} csi;
+};
+
+struct mt7915_static_dev {
+	struct list_head list;
+	u8 addr[ETH_ALEN];
+	bool active;
 };
 
 struct mt7915_dev {
@@ -648,4 +670,7 @@ void mt7915_sta_add_debugfs(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 int mt7915_mmio_wed_init(struct mt7915_dev *dev, void *pdev_ptr,
 			 bool pci, int *irq);
 
+/* Forward declarations for timer callbacks */
+void mt7915_csi_timer_callback(struct timer_list *t);
+void mt7915_force_timer_callback(struct timer_list *t);
 #endif

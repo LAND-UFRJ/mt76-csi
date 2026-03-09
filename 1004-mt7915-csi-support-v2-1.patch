@@ -1,0 +1,34 @@
+From 90d0d634eca8a79965f2ee3c42844bda1cb89474 Mon Sep 17 00:00:00 2001
+From: Gustavo Curi <gpcuri@land.ufrj.br>
+Date: Sat, 28 Feb 2026 01:13:22 +0000
+Subject: [PATCH] CSI: Adiciona suporte a MAC de Broadcast no filtro
+
+---
+ mt7915/mcu.c | 11 ++++++++---
+ 1 file changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/mt7915/mcu.c b/mt7915/mcu.c
+index 71ad11c3..8a0fe608 100644
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -4129,9 +4129,14 @@ int mt7915_mcu_set_csi(struct mt7915_phy *phy, u8 mode,
+ 		 mode, cfg, v1, v2, req.band);
+ 
+ 	if (is_valid_ether_addr(mac_addr)) {
+-		dev_info(dev->mt76.dev, "CSI: MAC filter - %pM\n", mac_addr);
+-		ether_addr_copy(req.mac_addr, mac_addr);
+-	}
++                dev_info(dev->mt76.dev, "CSI: MAC filter Unicast ativado - %pM\n", mac_addr);
++                ether_addr_copy(req.mac_addr, mac_addr);
++        } else if (is_broadcast_ether_addr(mac_addr)) {
++                dev_info(dev->mt76.dev, "CSI: MAC filter Broadcast (Arrastao) ativado - %pM\n", mac_addr);
++                ether_addr_copy(req.mac_addr, mac_addr);
++        } else {
++                dev_info(dev->mt76.dev, "CSI: MAC invalido ou zerado, enviando sem filtro de MAC.\n");
++        }
+ 
+ 	return mt76_mcu_send_msg(&dev->mt76, MCU_EXT_CMD(CSI_CTRL), &req,
+ 				 sizeof(req), false);
+-- 
+2.43.0
+
