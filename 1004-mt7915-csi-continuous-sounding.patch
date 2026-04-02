@@ -1,0 +1,75 @@
+diff --git a/mt7915/mcu.c b/mt7915/mcu.c
+index 71ad11c3..ef66bac3 100644
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -3681,6 +3681,58 @@ int mt7915_mcu_set_txbf(struct mt7915_dev *dev, u8 action)
+ 		return -EINVAL;
+ 	}
+ 
++ return mt76_mcu_send_msg(&dev->mt76, MCU_EXT_CMD(TXBF_ACTION), &req,
++				 sizeof(req), true);
++}
++
++int mt7915_mcu_set_txbf_periodic(struct mt7915_dev *dev, u8 action, u32 period_ms)
++{
++	struct {
++		u8 action;
++		union {
++			struct {
++				u8 snd_mode;
++				u8 sta_num;
++				u8 rsv;
++				u8 wlan_idx[4];
++				__le32 snd_period;
++			} __packed snd;
++			struct {
++				bool ebf;
++				bool ibf;
++				u8 rsv;
++			} __packed type;
++			struct {
++				u8 bf_num;
++				u8 bf_bitmap;
++				u8 bf_sel[8];
++				u8 rsv[5];
++			} __packed mod;
++		};
++	} __packed req = {
++		.action = action,
++	};
++
++#define MT_BF_PROCESSING	4
++	switch (action) {
++	case MT_BF_SOUNDING_ON:
++		req.snd.snd_mode = MT_BF_PROCESSING;
++		req.snd.snd_period = cpu_to_le32(period_ms);
++		dev_info(dev->mt76.dev, "CSI: sounding continuo - periodo=%ums\n",
++			  period_ms);
++		break;
++	case MT_BF_TYPE_UPDATE:
++		req.type.ebf = true;
++		req.type.ibf = dev->ibf;
++		break;
++	case MT_BF_MODULE_UPDATE:
++		req.mod.bf_num = 2;
++		req.mod.bf_bitmap = GENMASK(1, 0);
++		break;
++	default:
++		return -EINVAL;
++	}
++
+ 	return mt76_mcu_send_msg(&dev->mt76, MCU_EXT_CMD(TXBF_ACTION), &req,
+ 				 sizeof(req), true);
+ }
+diff --git a/mt7915/mt7915.h b/mt7915/mt7915.h
+index 7540794d..f3d79ef1 100644
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -552,6 +552,7 @@ int mt7915_mcu_set_txpower_frame(struct mt7915_phy *phy,
+ 				 struct ieee80211_vif *vif,
+ 				 struct ieee80211_sta *sta, s8 txpower);
+ int mt7915_mcu_set_txbf(struct mt7915_dev *dev, u8 action);
++int mt7915_mcu_set_txbf_periodic(struct mt7915_dev *dev, u8 action, u32 period_ms);
+ int mt7915_mcu_set_fcc5_lpn(struct mt7915_dev *dev, int val);
+ int mt7915_mcu_set_pulse_th(struct mt7915_dev *dev,
+ 			    const struct mt7915_dfs_pulse *pulse);

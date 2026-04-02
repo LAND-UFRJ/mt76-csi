@@ -1,0 +1,69 @@
+diff --git a/mt7915/vendor.c b/mt7915/vendor.c
+index f50696f6..097fec06 100644
+--- a/mt7915/vendor.c
++++ b/mt7915/vendor.c
+@@ -701,6 +701,35 @@ out:
+ 	return err;
+ }
+ 
++static int mt7915_vendor_csi_force(struct wiphy *wiphy,
++				  struct wireless_dev *wdev,
++				  const void *data,
++				  int data_len)
++{
++	struct ieee80211_hw *hw = wiphy_to_ieee80211_hw(wiphy);
++	struct mt7915_phy *phy = mt7915_hw_phy(hw);
++	struct mt7915_dev *dev = phy->dev;
++	u32 enable = 0;
++
++	dev_info(wiphy_dev(wiphy), "CSI: force vendor called\n");
++
++	if (data && data_len >= 4)
++		enable = *(u32 *)data;
++
++	if (enable) {
++		phy->csi.force_mode = true;
++		phy->csi.force_interval = 10;
++		mt7915_mcu_set_txbf(dev, MT_BF_SOUNDING_ON);
++		mt7915_mcu_set_csi(phy, 1, 0, 1, 0, NULL);
++		mt7915_force_timer_start(phy);
++	} else {
++		phy->csi.force_mode = false;
++		mt7915_force_timer_stop(phy);
++	}
++
++	return 0;
++}
++
+ static const struct wiphy_vendor_command mt7915_vendor_commands[] = {
+ 	{
+ 		.info = {
+@@ -714,6 +743,16 @@ static const struct wiphy_vendor_command mt7915_vendor_commands[] = {
+ 		.dumpit = mt7915_vendor_csi_ctrl_dump,
+                 .policy = VENDOR_CMD_RAW_DATA,
+                 .maxattr = 0,
++	},
++	{
++		.info = {
++			.vendor_id = MTK_NL80211_VENDOR_ID,
++			.subcmd = MTK_NL80211_VENDOR_SUBCMD_CSI_FORCE,
++		},
++		.flags = WIPHY_VENDOR_CMD_NEED_WDEV |
++			 WIPHY_VENDOR_CMD_NEED_NETDEV |
++				WIPHY_VENDOR_CMD_NEED_RUNNING,
++		.doit = mt7915_vendor_csi_force,
+ 	}
+ };
+ 
+diff --git a/mt7915/vendor.h b/mt7915/vendor.h
+index 40a1d233..ad34377a 100644
+--- a/mt7915/vendor.h
++++ b/mt7915/vendor.h
+@@ -5,6 +5,7 @@
+ 
+ enum mtk_nl80211_vendor_subcmds {
+ 	MTK_NL80211_VENDOR_SUBCMD_CSI_CTRL = 0xc2,
++	MTK_NL80211_VENDOR_SUBCMD_CSI_FORCE = 0xc3,
+ };
+ 
+ enum mtk_vendor_attr_csi_ctrl {

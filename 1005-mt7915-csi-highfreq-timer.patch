@@ -1,0 +1,40 @@
+diff --git a/mt7915/vendor.c b/mt7915/vendor.c
+index f50696f6..de30eca1 100644
+--- a/mt7915/vendor.c
++++ b/mt7915/vendor.c
+@@ -38,16 +38,18 @@ void mt7915_csi_timer_callback(struct timer_list *t)
+ 	if (!phy->csi.timer_enabled || !phy->csi.enable)
+ 		return;
+ 
++	dev_info(phy->dev->mt76.dev, "CSI: timer callback\n");
++
+ 	spin_lock_bh(&phy->csi.static_lock);
+ 	list_for_each_entry(static_dev, &phy->csi.static_list, list) {
+ 		memcpy(mac_addr, static_dev->addr, ETH_ALEN);
+-		mt7915_mcu_set_csi(phy, 1, 5, 1, 0, mac_addr);
++		mt7915_mcu_set_csi(phy, 1, 0, 1, 0, mac_addr);
+ 	}
+ 	spin_unlock_bh(&phy->csi.static_lock);
+ 
+ 	if (phy->csi.timer_running)
+ 		mod_timer(&phy->csi.csi_timer,
+-			  jiffies + msecs_to_jiffies(phy->csi.timer_interval_ms));
++			 jiffies + msecs_to_jiffies(phy->csi.timer_interval_ms));
+ }
+ 
+ void mt7915_force_timer_callback(struct timer_list *t)
+@@ -57,11 +59,12 @@ void mt7915_force_timer_callback(struct timer_list *t)
+ 	if (!phy->csi.force_mode || !phy->csi.enable)
+ 		return;
+ 
+-	mt7915_mcu_set_csi(phy, 1, 5, 1, 0, NULL);
++	dev_info(phy->dev->mt76.dev, "CSI: force callback\n");
++	mt7915_mcu_set_csi(phy, 1, 0, 1, 0, NULL);
+ 
+ 	if (phy->csi.timer_running)
+ 		mod_timer(&phy->csi.force_timer,
+-			  jiffies + msecs_to_jiffies(phy->csi.force_interval));
++			 jiffies + msecs_to_jiffies(phy->csi.force_interval));
+ }
+ 
+ static struct mt7915_static_dev *
