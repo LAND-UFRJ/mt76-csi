@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-3-Clause-Clear
+// SPDX-License-Identifier: ISC
 /* Copyright (C) 2020 MediaTek Inc. */
 
 #include <linux/fs.h>
@@ -35,11 +35,13 @@
 #define HE_PHY(p, c)			u8_get_bits(c, IEEE80211_HE_PHY_##p)
 #define HE_MAC(m, c)			u8_get_bits(c, IEEE80211_HE_MAC_##m)
 
-static int mt7915_mcu_report_csi(struct mt7915_dev *dev, struct sk_buff *skb);
-
 static bool sr_scene_detect = true;
 module_param(sr_scene_detect, bool, 0644);
 MODULE_PARM_DESC(sr_scene_detect, "Enable firmware scene detection algorithm");
+
+#ifdef CONFIG_MTK_VENDOR
+static int mt7915_mcu_report_csi(struct mt7915_dev *dev, struct sk_buff *skb);
+#endif
 
 static u8
 mt7915_mcu_get_sta_nss(u16 mcs_map)
@@ -199,8 +201,6 @@ mt7915_mcu_parse_response(struct mt76_dev *mdev, int cmd,
 static void
 mt7915_mcu_set_timeout(struct mt76_dev *mdev, int cmd)
 {
-	mdev->mcu.timeout = 5 * HZ;
-
 	if ((cmd & __MCU_CMD_FIELD_ID) != MCU_CMD_EXT_CID)
 		return;
 
@@ -211,9 +211,6 @@ mt7915_mcu_set_timeout(struct mt76_dev *mdev, int cmd)
 	case MCU_EXT_CMD_STA_REC_UPDATE:
 	case MCU_EXT_CMD_BSS_INFO_UPDATE:
 		mdev->mcu.timeout = 2 * HZ;
-		return;
-	case MCU_EXT_CMD_EFUSE_BUFFER_MODE:
-		mdev->mcu.timeout = 10 * HZ;
 		return;
 	default:
 		break;
@@ -235,6 +232,11 @@ mt7915_mcu_send_message(struct mt76_dev *mdev, struct sk_buff *skb,
 		qid = MT_MCUQ_WM;
 
 	mt7915_mcu_set_timeout(mdev, cmd);
+
+#ifdef MTK_DEBUG
+	if (dev->dbg.dump_mcu_pkt)
+		mt7915_packet_log_to_host(dev, skb->data, skb->len, PKT_BIN_DEBUG_MCU, 0);
+#endif
 
 	return mt76_tx_queue_skb_raw(dev, mdev->q_mcu[qid], skb, 0);
 }
@@ -310,35 +312,17 @@ mt7915_mcu_rx_radar_detected(struct mt7915_dev *dev, struct sk_buff *skb)
 {
 	struct mt76_phy *mphy = &dev->mt76.phy;
 	struct mt7915_mcu_rdd_report *r;
-	u32 sku;
 
 	r = (struct mt7915_mcu_rdd_report *)skb->data;
 
-	switch (r->rdd_idx) {
-	case MT_RDD_IDX_BAND0:
-		break;
-	case MT_RDD_IDX_BAND1:
-		sku = mt7915_check_adie(dev, true);
-		/* the main phy is bound to band 1 for this sku */
-		if (is_mt7986(&dev->mt76) &&
-		    (sku == MT7975_ONE_ADIE || sku == MT7976_ONE_ADIE))
-			break;
+	if (r->band_idx > MT_RX_SEL2)
+		return;
+
+	if ((r->band_idx && !dev->phy.mt76->band_idx) &&
+	    dev->mt76.phys[MT_BAND1])
 		mphy = dev->mt76.phys[MT_BAND1];
-		break;
-	case MT_RDD_IDX_BACKGROUND:
-		if (!dev->rdd2_phy)
-			return;
-		mphy = dev->rdd2_phy->mt76;
-		break;
-	default:
-		dev_err(dev->mt76.dev, "Unknown RDD idx %d\n", r->rdd_idx);
-		return;
-	}
 
-	if (!mphy)
-		return;
-
-	if (r->rdd_idx == MT_RDD_IDX_BACKGROUND)
+	if (r->band_idx == MT_RX_SEL2)
 		cfg80211_background_radar_event(mphy->hw->wiphy,
 						&dev->rdd2_chandef,
 						GFP_ATOMIC);
@@ -423,11 +407,13 @@ mt7915_mcu_rx_ext_event(struct mt7915_dev *dev, struct sk_buff *skb)
 	case MCU_EXT_EVENT_FW_LOG_2_HOST:
 		mt7915_mcu_rx_log_message(dev, skb);
 		break;
-	case MCU_EXT_EVENT_BCC_NOTIFY:
-		mt7915_mcu_rx_bcc_notify(dev, skb);
-		break;
+#ifdef CONFIG_MTK_VENDOR
 	case MCU_EXT_EVENT_CSI_REPORT:
 		mt7915_mcu_report_csi(dev, skb);
+		break;
+#endif
+	case MCU_EXT_EVENT_BCC_NOTIFY:
+		mt7915_mcu_rx_bcc_notify(dev, skb);
 		break;
 	default:
 		break;
@@ -460,7 +446,6 @@ void mt7915_mcu_rx_event(struct mt7915_dev *dev, struct sk_buff *skb)
 	     rxd->ext_eid == MCU_EXT_EVENT_ASSERT_DUMP ||
 	     rxd->ext_eid == MCU_EXT_EVENT_PS_SYNC ||
 	     rxd->ext_eid == MCU_EXT_EVENT_BCC_NOTIFY ||
-	     rxd->ext_eid == MCU_EXT_EVENT_CSI_REPORT ||
 	     !rxd->seq) &&
 	     !(rxd->eid == MCU_CMD_EXT_CID &&
 	       rxd->ext_eid == MCU_EXT_EVENT_WA_TX_STAT))
@@ -1365,7 +1350,6 @@ mt7915_mcu_get_mmps_mode(enum ieee80211_smps_mode smps)
 int mt7915_mcu_set_fixed_rate_ctrl(struct mt7915_dev *dev,
 				   struct ieee80211_vif *vif,
 				   struct ieee80211_sta *sta,
-				   struct mt76_wcid *wcid,
 				   void *data, u32 field)
 {
 	struct mt7915_vif *mvif = (struct mt7915_vif *)vif->drv_priv;
@@ -1437,7 +1421,7 @@ int mt7915_mcu_add_smps(struct mt7915_dev *dev, struct ieee80211_vif *vif,
 	if (ret)
 		return ret;
 
-	return mt7915_mcu_set_fixed_rate_ctrl(dev, vif, sta, &msta->wcid, NULL,
+	return mt7915_mcu_set_fixed_rate_ctrl(dev, vif, sta, NULL,
 					      RATE_PARAM_MMPS_UPDATE);
 }
 
@@ -1446,19 +1430,17 @@ mt7915_mcu_set_spe_idx(struct mt7915_dev *dev, struct ieee80211_vif *vif,
 		       struct ieee80211_sta *sta)
 {
 	struct mt7915_vif *mvif = (struct mt7915_vif *)vif->drv_priv;
-	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
 	struct mt76_phy *mphy = mvif->phy->mt76;
 	u8 spe_idx = mt76_connac_spe_idx(mphy->antenna_mask);
 
-	return mt7915_mcu_set_fixed_rate_ctrl(dev, vif, sta, &msta->wcid,
-					      &spe_idx, RATE_PARAM_SPE_UPDATE);
+	return mt7915_mcu_set_fixed_rate_ctrl(dev, vif, sta, &spe_idx,
+					      RATE_PARAM_SPE_UPDATE);
 }
 
 static int
 mt7915_mcu_add_rate_ctrl_fixed(struct mt7915_dev *dev,
 			       struct ieee80211_vif *vif,
-			       struct ieee80211_sta *sta,
-			       struct mt76_wcid *wcid)
+			       struct ieee80211_sta *sta)
 {
 	struct mt7915_vif *mvif = (struct mt7915_vif *)vif->drv_priv;
 	struct cfg80211_chan_def *chandef = &mvif->phy->mt76->chandef;
@@ -1506,7 +1488,7 @@ mt7915_mcu_add_rate_ctrl_fixed(struct mt7915_dev *dev,
 
 	/* fixed single rate */
 	if (nrates == 1) {
-		ret = mt7915_mcu_set_fixed_rate_ctrl(dev, vif, sta, wcid, &phy,
+		ret = mt7915_mcu_set_fixed_rate_ctrl(dev, vif, sta, &phy,
 						     RATE_PARAM_FIXED_MCS);
 		if (ret)
 			return ret;
@@ -1528,7 +1510,7 @@ mt7915_mcu_add_rate_ctrl_fixed(struct mt7915_dev *dev,
 		else
 			mt76_rmw_field(dev, addr, GENMASK(15, 12), phy.sgi);
 
-		ret = mt7915_mcu_set_fixed_rate_ctrl(dev, vif, sta, wcid, &phy,
+		ret = mt7915_mcu_set_fixed_rate_ctrl(dev, vif, sta, &phy,
 						     RATE_PARAM_FIXED_GI);
 		if (ret)
 			return ret;
@@ -1536,7 +1518,7 @@ mt7915_mcu_add_rate_ctrl_fixed(struct mt7915_dev *dev,
 
 	/* fixed HE_LTF */
 	if (mask->control[band].he_ltf != GENMASK(7, 0)) {
-		ret = mt7915_mcu_set_fixed_rate_ctrl(dev, vif, sta, wcid, &phy,
+		ret = mt7915_mcu_set_fixed_rate_ctrl(dev, vif, sta, &phy,
 						     RATE_PARAM_FIXED_HE_LTF);
 		if (ret)
 			return ret;
@@ -1649,14 +1631,15 @@ mt7915_mcu_sta_rate_ctrl_tlv(struct sk_buff *skb, struct mt7915_dev *dev,
 }
 
 int mt7915_mcu_add_rate_ctrl(struct mt7915_dev *dev, struct ieee80211_vif *vif,
-			     struct ieee80211_sta *sta, struct mt76_wcid *wcid,
-			     bool changed)
+			     struct ieee80211_sta *sta, bool changed)
 {
 	struct mt7915_vif *mvif = (struct mt7915_vif *)vif->drv_priv;
+	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
 	struct sk_buff *skb;
 	int ret;
 
-	skb = mt76_connac_mcu_alloc_sta_req(&dev->mt76, &mvif->mt76, wcid);
+	skb = mt76_connac_mcu_alloc_sta_req(&dev->mt76, &mvif->mt76,
+					    &msta->wcid);
 	if (IS_ERR(skb))
 		return PTR_ERR(skb);
 
@@ -1681,7 +1664,7 @@ int mt7915_mcu_add_rate_ctrl(struct mt7915_dev *dev, struct ieee80211_vif *vif,
 	 * and updates as peer fixed rate parameters, which overrides
 	 * sta_rec_ra and firmware rate control algorithm.
 	 */
-	return mt7915_mcu_add_rate_ctrl_fixed(dev, vif, sta, wcid);
+	return mt7915_mcu_add_rate_ctrl_fixed(dev, vif, sta);
 }
 
 static int
@@ -1712,9 +1695,8 @@ mt7915_mcu_add_group(struct mt7915_dev *dev, struct ieee80211_vif *vif,
 				 sizeof(req), true);
 }
 
-int __mt7915_mcu_add_sta(struct mt7915_dev *dev, struct ieee80211_vif *vif,
-			 struct ieee80211_sta *sta, struct mt76_wcid *wcid,
-			 int conn_state, bool newly)
+int mt7915_mcu_add_sta(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+		       struct ieee80211_sta *sta, int conn_state, bool newly)
 {
 	struct mt7915_vif *mvif = (struct mt7915_vif *)vif->drv_priv;
 	struct ieee80211_link_sta *link_sta;
@@ -1725,10 +1707,8 @@ int __mt7915_mcu_add_sta(struct mt7915_dev *dev, struct ieee80211_vif *vif,
 	msta = sta ? (struct mt7915_sta *)sta->drv_priv : &mvif->sta;
 	link_sta = sta ? &sta->deflink : NULL;
 
-	if (!wcid)
-		wcid = &msta->wcid;
-
-	skb = mt76_connac_mcu_alloc_sta_req(&dev->mt76, &mvif->mt76, wcid);
+	skb = mt76_connac_mcu_alloc_sta_req(&dev->mt76, &mvif->mt76,
+					    &msta->wcid);
 	if (IS_ERR(skb))
 		return PTR_ERR(skb);
 
@@ -1776,10 +1756,8 @@ int __mt7915_mcu_add_sta(struct mt7915_dev *dev, struct ieee80211_vif *vif,
 	}
 out:
 	ret = mt76_connac_mcu_sta_wed_update(&dev->mt76, skb);
-	if (ret) {
-		dev_kfree_skb(skb);
+	if (ret)
 		return ret;
-	}
 
 	return mt76_mcu_skb_send_msg(&dev->mt76, skb,
 				     MCU_EXT_CMD(STA_REC_UPDATE), true);
@@ -2128,21 +2106,16 @@ static int mt7915_load_firmware(struct mt7915_dev *dev)
 {
 	int ret;
 
-	/* Release Semaphore if taken by previous failed attempt */
-	ret = mt76_connac_mcu_patch_sem_ctrl(&dev->mt76, false);
-	if (ret != PATCH_REL_SEM_SUCCESS) {
-		dev_err(dev->mt76.dev, "Could not release semaphore\n");
-		/* Continue anyways */
-	}
-
-	/* Always restart MCU firmware */
-	mt76_connac_mcu_restart(&dev->mt76);
-
-	/* Check if MCU is ready */
-	ret = mt7915_firmware_state(dev, false);
-	if (ret) {
-		dev_err(dev->mt76.dev, "Firmware did not enter download state\n");
-		return ret;
+	/* make sure fw is download state */
+	if (mt7915_firmware_state(dev, false)) {
+		/* restart firmware once */
+		mt76_connac_mcu_restart(&dev->mt76);
+		ret = mt7915_firmware_state(dev, false);
+		if (ret) {
+			dev_err(dev->mt76.dev,
+				"Firmware is not ready for download\n");
+			return ret;
+		}
 	}
 
 	ret = mt76_connac2_load_patch(&dev->mt76, fw_name_var(dev, ROM_PATCH));
@@ -2369,7 +2342,10 @@ static int mt7915_red_set_watermark(struct mt7915_dev *dev)
 				 sizeof(req), false);
 }
 
-static int mt7915_mcu_set_red(struct mt7915_dev *dev, bool enabled)
+#ifndef MTK_DEBUG
+static
+#endif
+int mt7915_mcu_set_red(struct mt7915_dev *dev, bool enabled)
 {
 #define RED_DISABLE		0
 #define RED_BY_WA_ENABLE	2
@@ -2426,20 +2402,10 @@ int mt7915_mcu_init_firmware(struct mt7915_dev *dev)
 
 	mt76_connac_mcu_del_wtbl_all(&dev->mt76);
 
-#if IS_ENABLED(CONFIG_NET_MEDIATEK_SOC_WED)
-	if (mtk_wed_device_active(&dev->mt76.mmio.wed)) {
-		if (is_mt7915(&dev->mt76) ||
-		    !mtk_wed_get_rx_capa(&dev->mt76.mmio.wed))
-			ret = mt7915_mcu_wa_cmd(dev, MCU_WA_PARAM_CMD(CAPABILITY),
-			                        0, 0, 0);
-		else
-			ret = mt7915_mcu_wa_cmd(dev, MCU_WA_PARAM_CMD(SET),
-						MCU_WA_PARAM_WED_VERSION,
-						dev->mt76.mmio.wed.rev_id, 0);
-		if (ret)
-			return ret;
-	}
-#endif
+	if ((mtk_wed_device_active(&dev->mt76.mmio.wed) &&
+	     is_mt7915(&dev->mt76)) ||
+	    !mtk_wed_get_rx_capa(&dev->mt76.mmio.wed))
+		mt7915_mcu_wa_cmd(dev, MCU_WA_PARAM_CMD(CAPABILITY), 0, 0, 0);
 
 	ret = mt7915_mcu_set_mwds(dev, 1);
 	if (ret)
@@ -2748,14 +2714,11 @@ int mt7915_mcu_rdd_background_enable(struct mt7915_phy *phy,
 				     struct cfg80211_chan_def *chandef)
 {
 	struct mt7915_dev *dev = phy->dev;
-	int err, region, rdd_idx;
-
-	rdd_idx = mt7915_get_rdd_idx(phy, true);
-	if (rdd_idx < 0)
-		return -EINVAL;
+	int err, region;
 
 	if (!chandef) { /* disable offchain */
-		err = mt76_connac_mcu_rdd_cmd(&dev->mt76, RDD_STOP, rdd_idx, 0, 0);
+		err = mt76_connac_mcu_rdd_cmd(&dev->mt76, RDD_STOP, MT_RX_SEL2,
+					      0, 0);
 		if (err)
 			return err;
 
@@ -2781,7 +2744,8 @@ int mt7915_mcu_rdd_background_enable(struct mt7915_phy *phy,
 		break;
 	}
 
-	return mt76_connac_mcu_rdd_cmd(&dev->mt76, RDD_START, rdd_idx, 0, region);
+	return mt76_connac_mcu_rdd_cmd(&dev->mt76, RDD_START, MT_RX_SEL2,
+				       0, region);
 }
 
 int mt7915_mcu_set_chan_info(struct mt7915_phy *phy, int cmd)
@@ -2912,7 +2876,7 @@ int mt7915_mcu_set_eeprom(struct mt7915_dev *dev)
 				 &req, sizeof(req), true);
 }
 
-int mt7915_mcu_get_eeprom(struct mt7915_dev *dev, u32 offset, u8 *read_buf)
+int mt7915_mcu_get_eeprom(struct mt7915_dev *dev, u32 offset)
 {
 	struct mt7915_mcu_eeprom_info req = {
 		.addr = cpu_to_le32(round_down(offset,
@@ -2920,8 +2884,8 @@ int mt7915_mcu_get_eeprom(struct mt7915_dev *dev, u32 offset, u8 *read_buf)
 	};
 	struct mt7915_mcu_eeprom_info *res;
 	struct sk_buff *skb;
-	u8 *buf = read_buf;
 	int ret;
+	u8 *buf;
 
 	ret = mt76_mcu_send_and_get_msg(&dev->mt76,
 					MCU_EXT_QUERY(EFUSE_ACCESS),
@@ -2930,10 +2894,8 @@ int mt7915_mcu_get_eeprom(struct mt7915_dev *dev, u32 offset, u8 *read_buf)
 		return ret;
 
 	res = (struct mt7915_mcu_eeprom_info *)skb->data;
-	if (!buf)
-		buf = dev->mt76.eeprom.data + le32_to_cpu(res->addr);
+	buf = dev->mt76.eeprom.data + le32_to_cpu(res->addr);
 	memcpy(buf, res->data, MT7915_EEPROM_BLOCK_SIZE);
-
 	dev_kfree_skb(skb);
 
 	return 0;
@@ -3075,15 +3037,30 @@ static int mt7915_dpd_freq_idx(struct mt7915_dev *dev, u16 freq, u8 bw)
 		/* 5G BW160 */
 		5250, 5570, 5815
 	};
-	const u16 *freq_list;
-	int idx, n_freqs;
+	static const u16 freq_list_v2_7981[] = {
+		/* 5G BW20 */
+		5180, 5200, 5220, 5240,
+		5260, 5280, 5300, 5320,
+		5500, 5520, 5540, 5560,
+		5580, 5600, 5620, 5640,
+		5660, 5680, 5700, 5720,
+		5745, 5765, 5785, 5805,
+		5825, 5845, 5865, 5885,
+		/* 5G BW160 */
+		5250, 5570, 5815
+	};
+	const u16 *freq_list = freq_list_v1;
+	int n_freqs = ARRAY_SIZE(freq_list_v1);
+	int idx;
 
 	if (!is_mt7915(&dev->mt76)) {
-		freq_list = freq_list_v2;
-		n_freqs = ARRAY_SIZE(freq_list_v2);
-	} else {
-		freq_list = freq_list_v1;
-		n_freqs = ARRAY_SIZE(freq_list_v1);
+		if (is_mt7981(&dev->mt76)) {
+			freq_list = freq_list_v2_7981;
+			n_freqs = ARRAY_SIZE(freq_list_v2_7981);
+		} else {
+			freq_list = freq_list_v2;
+			n_freqs = ARRAY_SIZE(freq_list_v2);
+		}
 	}
 
 	if (freq < 4000) {
@@ -3359,12 +3336,11 @@ int mt7915_mcu_set_txpower_frame(struct mt7915_phy *phy,
 	int ret;
 	s8 txpower_sku[MT7915_SKU_RATE_NUM];
 
-	ret = mt7915_mcu_get_txpower_sku(phy, txpower_sku, sizeof(txpower_sku),
-					 TX_POWER_INFO_RATE);
+	ret = mt7915_mcu_get_txpower_sku(phy, txpower_sku, sizeof(txpower_sku));
 	if (ret)
 		return ret;
 
-	txpower = mt76_get_power_bound(mphy, txpower);
+	txpower = mt7915_get_power_bound(phy, txpower);
 	if (txpower > mphy->txpower_cur || txpower < 0)
 		return -EINVAL;
 
@@ -3400,136 +3376,51 @@ int mt7915_mcu_set_txpower_frame(struct mt7915_phy *phy,
 				 sizeof(req), true);
 }
 
-static void
-mt7915_update_txpower(struct mt7915_phy *phy, int tx_power)
-{
-	struct mt76_phy *mphy = phy->mt76;
-	struct ieee80211_channel *chan = mphy->main_chandef.chan;
-	int chain_idx, val, e2p_power_limit = 0;
-
-	if (!chan) {
-		mphy->txpower_cur = tx_power;
-		return;
-	}
-
-	for (chain_idx = 0; chain_idx < hweight16(mphy->chainmask); chain_idx++) {
-		val = mt7915_eeprom_get_target_power(phy->dev, chan, chain_idx);
-		val += mt7915_eeprom_get_power_delta(phy->dev, chan->band);
-
-		e2p_power_limit = max_t(int, e2p_power_limit, val);
-	}
-
-	if (phy->sku_limit_en)
-		mphy->txpower_cur = min_t(int, e2p_power_limit, tx_power);
-	else
-		mphy->txpower_cur = e2p_power_limit;
-}
-
 int mt7915_mcu_set_txpower_sku(struct mt7915_phy *phy)
 {
-#define TX_POWER_LIMIT_TABLE_RATE	0
-#define TX_POWER_LIMIT_TABLE_PATH	1
 	struct mt7915_dev *dev = phy->dev;
 	struct mt76_phy *mphy = phy->mt76;
 	struct ieee80211_hw *hw = mphy->hw;
-	struct mt7915_sku_val {
-		u8 format_id;
-		u8 limit_type;
-		u8 band_idx;
-	} __packed hdr = {
+	struct mt7915_mcu_txpower_sku req = {
 		.format_id = TX_POWER_LIMIT_TABLE,
-		.limit_type = TX_POWER_LIMIT_TABLE_RATE,
 		.band_idx = phy->mt76->band_idx,
 	};
-	int i, ret, tx_power;
-	const u8 *len = mt7915_sku_group_len;
-	struct mt76_power_limits la = {};
-	struct sk_buff *skb;
+	struct mt76_power_limits limits_array;
+	s8 *la = (s8 *)&limits_array;
+	int i, idx;
+	int tx_power;
 
-	tx_power = mt76_get_power_bound(mphy, hw->conf.power_level);
-	if (phy->sku_limit_en) {
-		tx_power = mt76_get_rate_power_limits(mphy, mphy->chandef.chan,
-						      &la, tx_power);
-		mt7915_update_txpower(phy, tx_power);
-	} else {
-		mt7915_update_txpower(phy, tx_power);
-		return 0;
+	tx_power = mt7915_get_power_bound(phy, hw->conf.power_level);
+	tx_power = mt76_get_rate_power_limits(mphy, mphy->chandef.chan,
+					      &limits_array, tx_power);
+	mphy->txpower_cur = tx_power;
+
+	for (i = 0, idx = 0; i < ARRAY_SIZE(mt7915_sku_group_len); i++) {
+		u8 mcs_num, len = mt7915_sku_group_len[i];
+		int j;
+
+		if (i >= SKU_HT_BW20 && i <= SKU_VHT_BW160) {
+			mcs_num = 10;
+
+			if (i == SKU_HT_BW20 || i == SKU_VHT_BW20)
+				la = (s8 *)&limits_array + 12;
+		} else {
+			mcs_num = len;
+		}
+
+		for (j = 0; j < min_t(u8, mcs_num, len); j++)
+			req.txpower_sku[idx + j] = la[j];
+
+		la += mcs_num;
+		idx += len;
 	}
 
-	skb = mt76_mcu_msg_alloc(&dev->mt76, NULL,
-				 sizeof(hdr) + MT7915_SKU_RATE_NUM);
-	if (!skb)
-		return -ENOMEM;
-
-	skb_put_data(skb, &hdr, sizeof(hdr));
-	skb_put_data(skb, &la.cck, len[SKU_CCK] + len[SKU_OFDM]);
-	skb_put_data(skb, &la.mcs[0], len[SKU_HT_BW20]);
-	skb_put_data(skb, &la.mcs[1], len[SKU_HT_BW40]);
-
-	/* vht */
-	for (i = 0; i < 4; i++) {
-		skb_put_data(skb, &la.mcs[i], sizeof(la.mcs[i]));
-		skb_put_zero(skb, 2);  /* padding */
-	}
-
-	/* he */
-	skb_put_data(skb, &la.ru[0], sizeof(la.ru));
-	ret = mt76_mcu_skb_send_msg(&dev->mt76, skb,
-				    MCU_EXT_CMD(TX_POWER_FEATURE_CTRL), true);
-	if (ret)
-		return ret;
-
-	/* only set per-path power table when it's configured */
-	if (!phy->sku_path_en)
-		return 0;
-
-	skb = mt76_mcu_msg_alloc(&dev->mt76, NULL,
-				 sizeof(hdr) + MT7915_SKU_PATH_NUM);
-	if (!skb)
-		return -ENOMEM;
-
-	hdr.limit_type = TX_POWER_LIMIT_TABLE_PATH;
-	skb_put_data(skb, &hdr, sizeof(hdr));
-	skb_put_data(skb, &la.path.cck, sizeof(la.path.cck));
-	skb_put_data(skb, &la.path.ofdm, sizeof(la.path.ofdm));
-	skb_put_data(skb, &la.path.ofdm_bf[1], sizeof(la.path.ofdm_bf) - 1);
-
-	/* HT20 and HT40 */
-	skb_put_data(skb, &la.path.ru[3], sizeof(la.path.ru[3]));
-	skb_put_data(skb, &la.path.ru_bf[3][1], sizeof(la.path.ru_bf[3]) - 1);
-	skb_put_data(skb, &la.path.ru[4], sizeof(la.path.ru[4]));
-	skb_put_data(skb, &la.path.ru_bf[4][1], sizeof(la.path.ru_bf[4]) - 1);
-
-	/* start from non-bf and bf fields of
-	 * BW20/RU242, BW40/RU484, BW80/RU996, BW160/RU2x996,
-	 * RU26, RU52, and RU106
-	 */
-
-	for (i = 0; i < 8; i++) {
-		bool bf = i % 2;
-		u8 idx = (i + 6) / 2;
-		s8 *buf = bf ? la.path.ru_bf[idx] : la.path.ru[idx];
-		/* The non-bf fields of RU26 to RU106 are special cases */
-		if (bf)
-			skb_put_data(skb, buf + 1, 9);
-		else
-			skb_put_data(skb, buf, 10);
-	}
-
-	for (i = 0; i < 6; i++) {
-		bool bf = i % 2;
-		u8 idx = i / 2;
-		s8 *buf = bf ? la.path.ru_bf[idx] : la.path.ru[idx];
-
-		skb_put_data(skb, buf, 10);
-	}
-
-	return mt76_mcu_skb_send_msg(&dev->mt76, skb,
-				     MCU_EXT_CMD(TX_POWER_FEATURE_CTRL), true);
+	return mt76_mcu_send_msg(&dev->mt76,
+				 MCU_EXT_CMD(TX_POWER_FEATURE_CTRL), &req,
+				 sizeof(req), true);
 }
 
-int mt7915_mcu_get_txpower_sku(struct mt7915_phy *phy, s8 *txpower, int len,
-			       u8 category)
+int mt7915_mcu_get_txpower_sku(struct mt7915_phy *phy, s8 *txpower, int len)
 {
 #define RATE_POWER_INFO	2
 	struct mt7915_dev *dev = phy->dev;
@@ -3540,9 +3431,10 @@ int mt7915_mcu_get_txpower_sku(struct mt7915_phy *phy, s8 *txpower, int len,
 		u8 _rsv;
 	} __packed req = {
 		.format_id = TX_POWER_LIMIT_INFO,
-		.category = category,
+		.category = RATE_POWER_INFO,
 		.band_idx = phy->mt76->band_idx,
 	};
+	s8 txpower_sku[MT7915_SKU_RATE_NUM][2];
 	struct sk_buff *skb;
 	int ret, i;
 
@@ -3552,15 +3444,9 @@ int mt7915_mcu_get_txpower_sku(struct mt7915_phy *phy, s8 *txpower, int len,
 	if (ret)
 		return ret;
 
-	if (category == TX_POWER_INFO_RATE) {
-		s8 res[MT7915_SKU_RATE_NUM][2];
-
-		memcpy(res, skb->data + 4, sizeof(res));
-		for (i = 0; i < len; i++)
-			txpower[i] = res[i][req.band_idx];
-	} else if (category == TX_POWER_INFO_PATH) {
-		memcpy(txpower, skb->data + 4, len);
-	}
+	memcpy(txpower_sku, skb->data + 4, sizeof(txpower_sku));
+	for (i = 0; i < len; i++)
+		txpower[i] = txpower_sku[i][req.band_idx];
 
 	dev_kfree_skb(skb);
 
@@ -3589,7 +3475,7 @@ int mt7915_mcu_set_test_param(struct mt7915_dev *dev, u8 param, bool test_mode,
 				 sizeof(req), false);
 }
 
-int mt7915_mcu_set_sku_en(struct mt7915_phy *phy)
+int mt7915_mcu_set_sku_en(struct mt7915_phy *phy, bool enable)
 {
 	struct mt7915_dev *dev = phy->dev;
 	struct mt7915_sku {
@@ -3598,21 +3484,13 @@ int mt7915_mcu_set_sku_en(struct mt7915_phy *phy)
 		u8 band_idx;
 		u8 rsv;
 	} __packed req = {
+		.format_id = TX_POWER_LIMIT_ENABLE,
 		.band_idx = phy->mt76->band_idx,
 	};
-	int ret;
 
-	req.sku_enable = phy->sku_limit_en;
-	req.format_id = TX_POWER_LIMIT_ENABLE;
+	pr_info("%s: enable = %d\n", __func__, enable);
 
-	ret = mt76_mcu_send_msg(&dev->mt76,
-				MCU_EXT_CMD(TX_POWER_FEATURE_CTRL), &req,
-				sizeof(req), true);
-	if (ret)
-		return ret;
-
-	req.sku_enable = phy->sku_path_en;
-	req.format_id = TX_POWER_LIMIT_PATH_ENABLE;
+	req.sku_enable = dev->dbg.sku_disable ? 0 : enable;
 
 	return mt76_mcu_send_msg(&dev->mt76,
 				 MCU_EXT_CMD(TX_POWER_FEATURE_CTRL), &req,
@@ -3977,68 +3855,6 @@ out:
 	return ret;
 }
 
-int mt7915_mcu_set_protection(struct mt7915_phy *phy, struct ieee80211_vif *vif,
-			      u8 ht_mode, bool use_cts_prot)
-{
-	struct mt7915_dev *dev = phy->dev;
-	int len = sizeof(struct sta_req_hdr) + sizeof(struct bss_info_prot);
-	struct mt7915_vif *mvif = (struct mt7915_vif *)vif->drv_priv;
-	struct bss_info_prot *prot;
-	struct sk_buff *skb;
-	struct tlv *tlv;
-	enum {
-		PROT_NONMEMBER	 = BIT(1),
-		PROT_20MHZ	 = BIT(2),
-		PROT_NONHT_MIXED = BIT(3),
-		PROT_LEGACY_ERP	 = BIT(5),
-		PROT_NONGF_STA	 = BIT(7),
-	};
-	u32 rts_threshold;
-
-	skb = __mt76_connac_mcu_alloc_sta_req(&dev->mt76, &mvif->mt76,
-					      NULL, len);
-	if (IS_ERR(skb))
-		return PTR_ERR(skb);
-
-	tlv = mt76_connac_mcu_add_tlv(skb, BSS_INFO_PROTECT_INFO,
-				      sizeof(*prot));
-	prot = (struct bss_info_prot *)tlv;
-
-	switch (ht_mode & IEEE80211_HT_OP_MODE_PROTECTION) {
-	case IEEE80211_HT_OP_MODE_PROTECTION_NONMEMBER:
-		prot->prot_mode = cpu_to_le32(PROT_NONMEMBER);
-		break;
-	case IEEE80211_HT_OP_MODE_PROTECTION_20MHZ:
-		prot->prot_mode = cpu_to_le32(PROT_20MHZ);
-		break;
-	case IEEE80211_HT_OP_MODE_PROTECTION_NONHT_MIXED:
-		prot->prot_mode = cpu_to_le32(PROT_NONHT_MIXED);
-		break;
-	}
-
-	if (ht_mode & IEEE80211_HT_OP_MODE_NON_GF_STA_PRSNT)
-		prot->prot_mode |= cpu_to_le32(PROT_NONGF_STA);
-
-	if (use_cts_prot)
-		prot->prot_mode |= cpu_to_le32(PROT_LEGACY_ERP);
-
-	/* reuse current RTS setting */
-	rts_threshold = phy->mt76->hw->wiphy->rts_threshold;
-	if (rts_threshold == (u32)-1)
-		prot->rts_len_thres = cpu_to_le32(MT7915_RTS_LEN_THRES);
-	else
-		prot->rts_len_thres = cpu_to_le32(rts_threshold);
-
-	prot->rts_pkt_thres = 0x2;
-
-	prot->he_rts_thres = cpu_to_le16(vif->bss_conf.frame_time_rts_th);
-	if (!prot->he_rts_thres)
-		prot->he_rts_thres = cpu_to_le16(DEFAULT_HE_DURATION_RTS_THRES);
-
-	return mt76_mcu_skb_send_msg(&dev->mt76, skb,
-				     MCU_EXT_CMD(BSS_INFO_UPDATE), true);
-}
-
 int mt7915_mcu_update_bss_color(struct mt7915_dev *dev, struct ieee80211_vif *vif,
 				struct cfg80211_he_bss_color *he_bss_color)
 {
@@ -4113,119 +3929,6 @@ int mt7915_mcu_twt_agrt_update(struct mt7915_dev *dev,
 				 &req, sizeof(req), true);
 }
 
-int mt7915_mcu_set_csi(struct mt7915_phy *phy, u8 mode,
-			u8 cfg, u8 v1, u32 v2, u8 *mac_addr)
-{
-	struct mt7915_dev *dev = phy->dev;
-	struct mt7915_mcu_csi req = {
-		.band = phy != &dev->phy,
-		.mode = mode,
-		.cfg = cfg,
-		.v1 = v1,
-		.v2 = cpu_to_le32(v2),
-	};
-
-	dev_info(dev->mt76.dev, "CSI: enviando comando MCU - mode=%d cfg=%d v1=%d v2=%d band=%d\n",
-		 mode, cfg, v1, v2, req.band);
-
-	if (is_valid_ether_addr(mac_addr)) {
-                dev_info(dev->mt76.dev, "CSI: MAC filter Unicast ativado - %pM\n", mac_addr);
-                ether_addr_copy(req.mac_addr, mac_addr);
-        } else if (is_broadcast_ether_addr(mac_addr)) {
-                dev_info(dev->mt76.dev, "CSI: MAC filter Broadcast (Arrastao) ativado - %pM\n", mac_addr);
-                ether_addr_copy(req.mac_addr, mac_addr);
-        } else {
-                dev_info(dev->mt76.dev, "CSI: MAC invalido ou zerado, enviando sem filtro de MAC.\n");
-        }
-
-	return mt76_mcu_send_msg(&dev->mt76, MCU_EXT_CMD(CSI_CTRL), &req,
-				 sizeof(req), false);
-}
-
-static int
-mt7915_mcu_report_csi(struct mt7915_dev *dev, struct sk_buff *skb)
-{
-	struct mt76_connac2_mcu_rxd *rxd = (struct mt76_connac2_mcu_rxd *)skb->data;
-	struct mt7915_phy *phy = &dev->phy;
-	struct mt7915_mcu_csi_report *cr;
-	struct csi_data *csi;
-	int len, i;
-
-	skb_pull(skb, sizeof(struct mt76_connac2_mcu_rxd));
-
-	len = le16_to_cpu(rxd->len) - sizeof(struct mt76_connac2_mcu_rxd) + 24;
-	if (len < sizeof(*cr))
-		return -EINVAL;
-
-	cr = (struct mt7915_mcu_csi_report *)skb->data;
-
-	if (phy->csi.interval &&
-	    le32_to_cpu(cr->ts) < phy->csi.last_record + phy->csi.interval)
-		return 0;
-
-	csi = kzalloc(sizeof(*csi), GFP_KERNEL);
-	if (!csi)
-		return -ENOMEM;
-
-#define SET_CSI_DATA(_field)	csi->_field = le32_to_cpu(cr->_field)
-	SET_CSI_DATA(ch_bw);
-	SET_CSI_DATA(rssi);
-	SET_CSI_DATA(snr);
-	SET_CSI_DATA(data_num);
-	SET_CSI_DATA(data_bw);
-	SET_CSI_DATA(pri_ch_idx);
-	SET_CSI_DATA(info);
-	SET_CSI_DATA(rx_mode);
-	SET_CSI_DATA(h_idx);
-	SET_CSI_DATA(ts);
-
-	SET_CSI_DATA(band);
-	if (csi->band)
-		phy = mt7915_ext_phy(dev);
-#undef SET_CSI_DATA
-
-	dev_info(dev->mt76.dev, "CSI: report recebido - RSSI=%d SNR=%d data_num=%d ts=%u ta=%pM\n",
-		 (int8_t)csi->rssi, (int8_t)csi->snr, csi->data_num, csi->ts, cr->ta);
-
-	for (i = 0; i < csi->data_num; i++) {
-		csi->data_i[i] = le16_to_cpu(cr->data_i[i]);
-		csi->data_q[i] = le16_to_cpu(cr->data_q[i]);
-	}
-
-	memcpy(csi->ta, cr->ta, ETH_ALEN);
-	csi->tx_idx = le32_get_bits(cr->trx_idx, GENMASK(31, 16));
-	csi->rx_idx = le32_get_bits(cr->trx_idx, GENMASK(15, 0));
-
-	INIT_LIST_HEAD(&csi->node);
-	spin_lock_bh(&phy->csi.csi_lock);
-
-	if (!phy->csi.enable) {
-		kfree(csi);
-		spin_unlock_bh(&phy->csi.csi_lock);
-		return 0;
-	}
-
-	list_add_tail(&csi->node, &phy->csi.csi_list);
-	phy->csi.count++;
-
-	if (phy->csi.count > CSI_MAX_BUF_NUM) {
-		struct csi_data *old;
-
-		old = list_first_entry(&phy->csi.csi_list,
-				       struct csi_data, node);
-
-		list_del(&old->node);
-		kfree(old);
-		phy->csi.count--;
-	}
-
-	if (csi->h_idx & BIT(15)) /* last chain */
-		phy->csi.last_record = csi->ts;
-	spin_unlock_bh(&phy->csi.csi_lock);
-
-	return 0;
-}
-
 int mt7915_mcu_wed_wa_tx_stats(struct mt7915_dev *dev, u16 wlan_idx)
 {
 	struct {
@@ -4281,7 +3984,7 @@ int mt7915_mcu_wed_wa_tx_stats(struct mt7915_dev *dev, u16 wlan_idx)
 
 	rcu_read_lock();
 
-	wcid = mt76_wcid_ptr(dev, wlan_idx);
+	wcid = rcu_dereference(dev->mt76.wcid[wlan_idx]);
 	if (wcid)
 		wcid->stats.tx_packets += le32_to_cpu(res->tx_packets);
 	else
@@ -4293,6 +3996,125 @@ out:
 
 	return ret;
 }
+
+#ifdef CONFIG_MTK_VENDOR
+int mt7915_mcu_set_csi(struct mt7915_phy *phy, u8 mode,
+			u8 cfg, u8 v1, u32 v2, u8 *mac_addr)
+{
+	struct mt7915_dev *dev = phy->dev;
+	struct mt7915_mcu_csi req = {
+		.band = phy != &dev->phy,
+		.mode = mode,
+		.cfg = cfg,
+		.v1 = v1,
+		.v2 = cpu_to_le32(v2),
+	};
+
+	if (is_valid_ether_addr(mac_addr))
+		ether_addr_copy(req.mac_addr, mac_addr);
+
+	return mt76_mcu_send_msg(&dev->mt76, MCU_EXT_CMD(CSI_CTRL), &req,
+				 sizeof(req), false);
+}
+
+static int
+mt7915_mcu_report_csi(struct mt7915_dev *dev, struct sk_buff *skb)
+{
+	struct mt76_connac2_mcu_rxd *rxd = (struct mt76_connac2_mcu_rxd *)skb->data;
+	struct mt7915_phy *phy = &dev->phy;
+	struct mt7915_mcu_csi_report *cr;
+	struct csi_data *csi;
+	int len, i;
+
+	skb_pull(skb, sizeof(struct mt76_connac2_mcu_rxd));
+
+	len = le16_to_cpu(rxd->len) - sizeof(struct mt76_connac2_mcu_rxd) + 24;
+	if (len < sizeof(*cr))
+		return -EINVAL;
+
+	cr = (struct mt7915_mcu_csi_report *)skb->data;
+
+	if (phy->csi.interval &&
+	    le32_to_cpu(cr->ts) < phy->csi.last_record + phy->csi.interval)
+		return 0;
+
+	csi = kzalloc(sizeof(*csi), GFP_KERNEL);
+	if (!csi)
+		return -ENOMEM;
+
+#define SET_CSI_DATA(_field)	csi->_field = le32_to_cpu(cr->_field)
+	SET_CSI_DATA(ch_bw);
+	SET_CSI_DATA(rssi);
+	SET_CSI_DATA(snr);
+	SET_CSI_DATA(data_num);
+	SET_CSI_DATA(data_bw);
+	SET_CSI_DATA(pri_ch_idx);
+	SET_CSI_DATA(info);
+	SET_CSI_DATA(rx_mode);
+	SET_CSI_DATA(h_idx);
+	SET_CSI_DATA(ts);
+
+	SET_CSI_DATA(band);
+	if (csi->band && !phy->mt76->band_idx)
+		phy = mt7915_ext_phy(dev);
+#undef SET_CSI_DATA
+
+	for (i = 0; i < csi->data_num; i++) {
+		csi->data_i[i] = le16_to_cpu(cr->data_i[i]);
+		csi->data_q[i] = le16_to_cpu(cr->data_q[i]);
+	}
+
+	memcpy(csi->ta, cr->ta, ETH_ALEN);
+	csi->tx_idx = le32_get_bits(cr->trx_idx, GENMASK(31, 16));
+	csi->rx_idx = le32_get_bits(cr->trx_idx, GENMASK(15, 0));
+
+	INIT_LIST_HEAD(&csi->node);
+	spin_lock_bh(&phy->csi.csi_lock);
+
+	if (!phy->csi.enable) {
+		kfree(csi);
+		spin_unlock_bh(&phy->csi.csi_lock);
+		return 0;
+	}
+
+	list_add_tail(&csi->node, &phy->csi.csi_list);
+	phy->csi.count++;
+
+	if (phy->csi.count > CSI_MAX_BUF_NUM) {
+		struct csi_data *old;
+
+		old = list_first_entry(&phy->csi.csi_list,
+				       struct csi_data, node);
+
+		list_del(&old->node);
+		kfree(old);
+		phy->csi.count--;
+	}
+
+	if (csi->h_idx & BIT(15)) /* last chain */
+		phy->csi.last_record = csi->ts;
+	spin_unlock_bh(&phy->csi.csi_lock);
+
+	return 0;
+}
+#endif
+
+#ifdef MTK_DEBUG
+int mt7915_dbg_mcu_wa_cmd(struct mt7915_dev *dev, int cmd, u32 a1, u32 a2, u32 a3, bool wait_resp)
+{
+	struct {
+		__le32 args[3];
+	} req = {
+		.args = {
+			cpu_to_le32(a1),
+			cpu_to_le32(a2),
+			cpu_to_le32(a3),
+		},
+	};
+
+	return mt76_mcu_send_msg(&dev->mt76, cmd, &req, sizeof(req), wait_resp);
+}
+#endif
 
 int mt7915_mcu_rf_regval(struct mt7915_dev *dev, u32 regidx, u32 *val, bool set)
 {
@@ -4322,3 +4144,22 @@ int mt7915_mcu_rf_regval(struct mt7915_dev *dev, u32 regidx, u32 *val, bool set)
 
 	return 0;
 }
+
+#ifdef MTK_DEBUG
+int mt7915_mcu_set_amsdu_algo(struct mt7915_dev *dev, u16 wcid, u8 enable)
+{
+	struct {
+		u16 action;
+		u8 _rsv1[2];
+		u16 wcid;
+		u8 enable;
+		u8 _rsv2[5];
+	} __packed req = {
+		.action = cpu_to_le16(1),
+		.wcid = cpu_to_le16(wcid),
+		.enable = enable,
+	};
+
+	return mt76_mcu_send_msg(&dev->mt76, MCU_EXT_CMD(MEC_CTRL), &req, sizeof(req), true);
+}
+#endif

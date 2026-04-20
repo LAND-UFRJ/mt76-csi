@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-3-Clause-Clear
+// SPDX-License-Identifier: ISC
 /*
  * Copyright (C) 2024 Felix Fietkau <nbd@nbd.name>
  */
@@ -16,13 +16,11 @@ static void mt76_scan_complete(struct mt76_dev *dev, bool abort)
 
 	clear_bit(MT76_SCANNING, &phy->state);
 
-	if (dev->scan.chan && phy->main_chandef.chan && phy->offchannel &&
-	    !test_bit(MT76_MCU_RESET, &dev->phy.state))
+	if (dev->scan.chan && phy->main_chandef.chan)
 		mt76_set_channel(phy, &phy->main_chandef, false);
 	mt76_put_vif_phy_link(phy, dev->scan.vif, dev->scan.mlink);
 	memset(&dev->scan, 0, sizeof(dev->scan));
-	if (!test_bit(MT76_MCU_RESET, &dev->phy.state))
-		ieee80211_scan_completed(phy->hw, &info);
+	ieee80211_scan_completed(phy->hw, &info);
 }
 
 void mt76_abort_scan(struct mt76_dev *dev)
@@ -30,7 +28,6 @@ void mt76_abort_scan(struct mt76_dev *dev)
 	cancel_delayed_work_sync(&dev->scan_work);
 	mt76_scan_complete(dev, true);
 }
-EXPORT_SYMBOL_GPL(mt76_abort_scan);
 
 static void
 mt76_scan_send_probe(struct mt76_dev *dev, struct cfg80211_ssid *ssid)
@@ -79,23 +76,6 @@ out:
 	rcu_read_unlock();
 }
 
-void mt76_scan_rx_beacon(struct mt76_dev *dev, struct ieee80211_channel *chan)
-{
-	struct mt76_phy *phy;
-
-	if (!dev->scan.beacon_wait || dev->scan.beacon_received ||
-	    dev->scan.chan != chan)
-		return;
-
-	phy = dev->scan.phy;
-	if (!phy)
-		return;
-
-	dev->scan.beacon_received = true;
-	ieee80211_queue_delayed_work(phy->hw, &dev->scan_work, 0);
-}
-EXPORT_SYMBOL_GPL(mt76_scan_rx_beacon);
-
 void mt76_scan_work(struct work_struct *work)
 {
 	struct mt76_dev *dev = container_of(work, struct mt76_dev,
@@ -104,24 +84,14 @@ void mt76_scan_work(struct work_struct *work)
 	struct cfg80211_chan_def chandef = {};
 	struct mt76_phy *phy = dev->scan.phy;
 	int duration = HZ / 9; /* ~110 ms */
-	bool beacon_rx;
 	int i;
-
-	if (!phy || !req)
-		return;
-
-	beacon_rx = dev->scan.beacon_wait && dev->scan.beacon_received;
-	dev->scan.beacon_wait = false;
-
-	if (beacon_rx)
-		goto probe;
 
 	if (dev->scan.chan_idx >= req->n_channels) {
 		mt76_scan_complete(dev, false);
 		return;
 	}
 
-	if (dev->scan.chan && phy->num_sta && phy->offchannel) {
+	if (dev->scan.chan && phy->num_sta) {
 		dev->scan.chan = NULL;
 		mt76_set_channel(phy, &phy->main_chandef, false);
 		goto out;
@@ -129,28 +99,23 @@ void mt76_scan_work(struct work_struct *work)
 
 	dev->scan.chan = req->channels[dev->scan.chan_idx++];
 	cfg80211_chandef_create(&chandef, dev->scan.chan, NL80211_CHAN_HT20);
-	if (dev->scan.chan != phy->main_chandef.chan)
-		mt76_set_channel(phy, &chandef, true);
+	mt76_set_channel(phy, &chandef, true);
 
-	if (!req->n_ssids)
+	if (!req->n_ssids ||
+	    chandef.chan->flags & (IEEE80211_CHAN_NO_IR | IEEE80211_CHAN_RADAR))
 		goto out;
 
-	if (chandef.chan->flags & (IEEE80211_CHAN_NO_IR | IEEE80211_CHAN_RADAR)) {
-		dev->scan.beacon_received = false;
-		dev->scan.beacon_wait = true;
-		goto out;
-	}
-
-probe:
-	if (phy->offchannel)
-		duration = HZ / 16; /* ~60 ms */
+	duration = HZ / 16; /* ~60 ms */
 	local_bh_disable();
 	for (i = 0; i < req->n_ssids; i++)
 		mt76_scan_send_probe(dev, &req->ssids[i]);
 	local_bh_enable();
 
 out:
-	if (dev->scan.chan && phy->offchannel)
+	if (!duration)
+		return;
+
+	if (dev->scan.chan)
 		duration = max_t(int, duration,
 			         msecs_to_jiffies(req->duration +
 						  (req->duration >> 5)));
@@ -174,8 +139,7 @@ int mt76_hw_scan(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 
 	mutex_lock(&dev->mutex);
 
-	if (dev->scan.req || phy->roc_vif ||
-	    test_bit(MT76_MCU_RESET, &dev->phy.state)) {
+	if (dev->scan.req || phy->roc_vif) {
 		ret = -EBUSY;
 		goto out;
 	}

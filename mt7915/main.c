@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-3-Clause-Clear
+// SPDX-License-Identifier: ISC
 /* Copyright (C) 2020 MediaTek Inc. */
 
 #include <linux/etherdevice.h>
@@ -68,12 +68,12 @@ int mt7915_run(struct ieee80211_hw *hw)
 	if (ret)
 		goto out;
 
-	ret = mt76_connac_mcu_set_rts_thresh(&dev->mt76, MT7915_RTS_LEN_THRES,
+	ret = mt76_connac_mcu_set_rts_thresh(&dev->mt76, 0x92b,
 					     phy->mt76->band_idx);
 	if (ret)
 		goto out;
 
-	ret = mt7915_mcu_set_sku_en(phy);
+	ret = mt7915_mcu_set_sku_en(phy, true);
 	if (ret)
 		goto out;
 
@@ -256,6 +256,7 @@ static int mt7915_add_interface(struct ieee80211_hw *hw,
 	mvif->sta.wcid.idx = idx;
 	mvif->sta.wcid.tx_info |= MT_WCID_TX_INFO_SET;
 	mt76_wcid_init(&mvif->sta.wcid, phy->mt76->band_idx);
+	mvif->sta.vif = mvif;
 
 	mt7915_mac_wtbl_update(dev, idx,
 			       MT_WTBL_UPDATE_ADM_COUNT_CLEAR);
@@ -449,8 +450,7 @@ out:
 	return err;
 }
 
-static int mt7915_config(struct ieee80211_hw *hw, int radio_idx,
-			 u32 changed)
+static int mt7915_config(struct ieee80211_hw *hw, u32 changed)
 {
 	struct mt7915_dev *dev = mt7915_hw_dev(hw);
 	struct mt7915_phy *phy = mt7915_hw_phy(hw);
@@ -633,9 +633,8 @@ static void mt7915_bss_info_changed(struct ieee80211_hw *hw,
 	if (set_sta == 1)
 		mt7915_mcu_add_sta(dev, vif, NULL, CONN_STATE_PORT_SECURE, false);
 
-	if (changed & BSS_CHANGED_HT || changed & BSS_CHANGED_ERP_CTS_PROT)
-		mt7915_mcu_set_protection(phy, vif, info->ht_operation_mode,
-					  info->use_cts_prot);
+	if (changed & BSS_CHANGED_ERP_CTS_PROT)
+		mt7915_mac_enable_rtscts(dev, vif, info->use_cts_prot);
 
 	if (changed & BSS_CHANGED_ERP_SLOT) {
 		int slottime = 9;
@@ -748,14 +747,7 @@ int mt7915_mac_sta_add(struct mt76_dev *mdev, struct ieee80211_vif *vif,
 	bool ext_phy = mvif->phy != &dev->phy;
 	int idx;
 
-	if (mtk_wed_device_active(&dev->mt76.mmio.wed) &&
-	    !is_mt7915(&dev->mt76) &&
-	    test_bit(MT_WCID_FLAG_4ADDR, &msta->wcid.flags))
-		idx = __mt76_wcid_alloc(mdev->wcid_mask, MT76_WED_WDS_MIN,
-					MT76_WED_WDS_MAX);
-	else
-		idx = mt76_wcid_alloc(mdev->wcid_mask, MT7915_WTBL_STA);
-
+	idx = mt76_wcid_alloc(dev->mt76.wcid_mask, MT7915_WTBL_STA);
 	if (idx < 0)
 		return -ENOSPC;
 
@@ -844,7 +836,7 @@ int mt7915_mac_sta_event(struct mt76_dev *mdev, struct ieee80211_vif *vif,
 		addr = mt7915_mac_wtbl_lmac_addr(dev, msta->wcid.idx, 30);
 		mt76_rmw_field(dev, addr, GENMASK(7, 0), 0xa0);
 
-		ret = mt7915_mcu_add_rate_ctrl(dev, vif, sta, &msta->wcid, false);
+		ret = mt7915_mcu_add_rate_ctrl(dev, vif, sta, false);
 		if (ret)
 			return ret;
 
@@ -915,8 +907,7 @@ static void mt7915_tx(struct ieee80211_hw *hw,
 	mt76_tx(mphy, control->sta, wcid, skb);
 }
 
-static int mt7915_set_rts_threshold(struct ieee80211_hw *hw, int radio_idx,
-				    u32 val)
+static int mt7915_set_rts_threshold(struct ieee80211_hw *hw, u32 val)
 {
 	struct mt7915_dev *dev = mt7915_hw_dev(hw);
 	struct mt7915_phy *phy = mt7915_hw_phy(hw);
@@ -1112,8 +1103,7 @@ mt7915_offset_tsf(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 }
 
 static void
-mt7915_set_coverage_class(struct ieee80211_hw *hw, int radio_idx,
-			  s16 coverage_class)
+mt7915_set_coverage_class(struct ieee80211_hw *hw, s16 coverage_class)
 {
 	struct mt7915_phy *phy = mt7915_hw_phy(hw);
 	struct mt7915_dev *dev = phy->dev;
@@ -1125,7 +1115,7 @@ mt7915_set_coverage_class(struct ieee80211_hw *hw, int radio_idx,
 }
 
 static int
-mt7915_set_antenna(struct ieee80211_hw *hw, int radio_idx, u32 tx_ant, u32 rx_ant)
+mt7915_set_antenna(struct ieee80211_hw *hw, u32 tx_ant, u32 rx_ant)
 {
 	struct mt7915_dev *dev = mt7915_hw_dev(hw);
 	struct mt7915_phy *phy = mt7915_hw_phy(hw);
@@ -1235,10 +1225,9 @@ static void mt7915_sta_rc_work(void *data, struct ieee80211_sta *sta)
 
 static void mt7915_sta_rc_update(struct ieee80211_hw *hw,
 				 struct ieee80211_vif *vif,
-				 struct ieee80211_link_sta *link_sta,
+				 struct ieee80211_sta *sta,
 				 u32 changed)
 {
-	struct ieee80211_sta *sta = link_sta->sta;
 	struct mt7915_phy *phy = mt7915_hw_phy(hw);
 	struct mt7915_dev *dev = phy->dev;
 	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
@@ -1275,40 +1264,6 @@ mt7915_set_bitrate_mask(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	return 0;
 }
 
-static void mt7915_sta_wed_set_4addr(struct mt7915_dev *dev, struct ieee80211_vif *vif,
-				     struct ieee80211_sta *sta)
-{
-	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
-	int min = MT76_WED_WDS_MIN, max = MT76_WED_WDS_MAX;
-	int idx, prev_idx = msta->wcid.idx;
-	struct mt76_wcid wcid = msta->wcid;
-	int state;
-
-	if (!is_mt7915(&dev->mt76))
-	       return;
-
-	if (msta->wcid.idx >= min && msta->wcid.idx < max)
-		return;
-
-	idx = __mt76_wcid_alloc(dev->mt76.wcid_mask, min, max);
-	if (idx < 0)
-		return;
-
-	wcid.idx = idx;
-	state = msta->wcid.sta ? CONN_STATE_PORT_SECURE : CONN_STATE_DISCONNECT;
-	__mt7915_mcu_add_sta(dev, vif, sta, &wcid, state, true);
-	mt7915_mcu_add_rate_ctrl(dev, vif, sta, &wcid, false);
-	rcu_assign_pointer(dev->mt76.wcid[idx], &msta->wcid);
-	msta->wcid.idx = idx;
-
-	synchronize_rcu();
-
-	rcu_assign_pointer(dev->mt76.wcid[prev_idx], NULL);
-	mt76_wcid_mask_clear(dev->mt76.wcid_mask, prev_idx);
-	wcid.idx = prev_idx;
-	__mt7915_mcu_add_sta(dev, vif, sta, &wcid, CONN_STATE_DISCONNECT, false);
-}
-
 static void mt7915_sta_set_4addr(struct ieee80211_hw *hw,
 				 struct ieee80211_vif *vif,
 				 struct ieee80211_sta *sta,
@@ -1321,9 +1276,6 @@ static void mt7915_sta_set_4addr(struct ieee80211_hw *hw,
 		set_bit(MT_WCID_FLAG_4ADDR, &msta->wcid.flags);
 	else
 		clear_bit(MT_WCID_FLAG_4ADDR, &msta->wcid.flags);
-
-	if (mtk_wed_device_active(&dev->mt76.mmio.wed) && enabled)
-		mt7915_sta_wed_set_4addr(dev, vif, sta);
 
 	if (!msta->wcid.sta)
 		return;
@@ -1703,7 +1655,7 @@ mt7915_twt_teardown_request(struct ieee80211_hw *hw,
 }
 
 static int
-mt7915_set_frag_threshold(struct ieee80211_hw *hw, int radio_idx, u32 val)
+mt7915_set_frag_threshold(struct ieee80211_hw *hw, u32 val)
 {
 	return 0;
 }
@@ -1774,19 +1726,15 @@ mt7915_net_fill_forward_path(struct ieee80211_hw *hw,
 	if (!mtk_wed_device_active(wed))
 		return -ENODEV;
 
-	if (msta->wcid.idx > MT7915_WTBL_STA)
+	if (msta->wcid.idx > 0xff)
 		return -EIO;
 
 	path->type = DEV_PATH_MTK_WDMA;
 	path->dev = ctx->dev;
 	path->mtk_wdma.wdma_idx = wed->wdma_idx;
 	path->mtk_wdma.bss = mvif->mt76.idx;
+	path->mtk_wdma.wcid = is_mt7915(&dev->mt76) ? msta->wcid.idx : 0x3ff;
 	path->mtk_wdma.queue = phy != &dev->phy;
-	if (test_bit(MT_WCID_FLAG_4ADDR, &msta->wcid.flags) ||
-	    is_mt7915(&dev->mt76))
-		path->mtk_wdma.wcid = msta->wcid.idx;
-	else
-		path->mtk_wdma.wcid = 0x3ff;
 
 	ctx->dev = NULL;
 
@@ -1823,7 +1771,7 @@ const struct ieee80211_ops mt7915_ops = {
 	.stop_ap = mt7915_stop_ap,
 	.sta_state = mt76_sta_state,
 	.sta_pre_rcu_remove = mt76_sta_pre_rcu_remove,
-	.link_sta_rc_update = mt7915_sta_rc_update,
+	.sta_rc_update = mt7915_sta_rc_update,
 	.set_key = mt7915_set_key,
 	.ampdu_action = mt7915_ampdu_action,
 	.set_rts_threshold = mt7915_set_rts_threshold,

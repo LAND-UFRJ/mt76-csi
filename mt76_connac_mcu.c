@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-3-Clause-Clear
+// SPDX-License-Identifier: ISC
 /* Copyright (C) 2020 MediaTek Inc. */
 
 #include <linux/firmware.h>
@@ -67,7 +67,8 @@ int mt76_connac_mcu_init_download(struct mt76_dev *dev, u32 addr, u32 len,
 	if ((!is_connac_v1(dev) && addr == MCU_PATCH_ADDRESS) ||
 	    (is_mt7921(dev) && addr == 0x900000) ||
 	    (is_mt7925(dev) && (addr == 0x900000 || addr == 0xe0002800)) ||
-	    (is_mt799x(dev) && addr == 0x900000))
+	    (is_mt7996(dev) && addr == 0x900000) ||
+	    (is_mt7992(dev) && addr == 0x900000))
 		cmd = MCU_CMD(PATCH_START_REQ);
 	else
 		cmd = MCU_CMD(TARGET_ADDRESS_LEN_REQ);
@@ -287,7 +288,7 @@ __mt76_connac_mcu_alloc_sta_req(struct mt76_dev *dev, struct mt76_vif_link *mvif
 
 	mt76_connac_mcu_get_wlan_idx(dev, wcid, &hdr.wlan_idx_lo,
 				     &hdr.wlan_idx_hi);
-	skb = __mt76_mcu_msg_alloc(dev, NULL, len, len, GFP_ATOMIC);
+	skb = mt76_mcu_msg_alloc(dev, NULL, len);
 	if (!skb)
 		return ERR_PTR(-ENOMEM);
 
@@ -1167,7 +1168,7 @@ int mt76_connac_mcu_uni_add_dev(struct mt76_phy *phy,
 			.tag = cpu_to_le16(DEV_INFO_ACTIVE),
 			.len = cpu_to_le16(sizeof(struct req_tlv)),
 			.active = enable,
-			.link_idx = mvif->link_idx,
+			.link_idx = mvif->idx,
 		},
 	};
 	struct {
@@ -1190,7 +1191,7 @@ int mt76_connac_mcu_uni_add_dev(struct mt76_phy *phy,
 			.bmc_tx_wlan_idx = cpu_to_le16(wcid->idx),
 			.sta_idx = cpu_to_le16(wcid->idx),
 			.conn_state = 1,
-			.link_idx = mvif->link_idx,
+			.link_idx = mvif->idx,
 		},
 	};
 	int err, idx, cmd, len;
@@ -1295,10 +1296,8 @@ int mt76_connac_mcu_sta_ba(struct mt76_dev *dev, struct mt76_vif_link *mvif,
 				    wtbl_hdr);
 
 	ret = mt76_connac_mcu_sta_wed_update(dev, skb);
-	if (ret) {
-		dev_kfree_skb(skb);
+	if (ret)
 		return ret;
-	}
 
 	ret = mt76_mcu_skb_send_msg(dev, skb, cmd, true);
 	if (ret)
@@ -1311,10 +1310,8 @@ int mt76_connac_mcu_sta_ba(struct mt76_dev *dev, struct mt76_vif_link *mvif,
 	mt76_connac_mcu_sta_ba_tlv(skb, params, enable, tx);
 
 	ret = mt76_connac_mcu_sta_wed_update(dev, skb);
-	if (ret) {
-		dev_kfree_skb(skb);
+	if (ret)
 		return ret;
-	}
 
 	return mt76_mcu_skb_send_msg(dev, skb, cmd, true);
 }
@@ -1666,72 +1663,9 @@ int mt76_connac_mcu_uni_add_bss(struct mt76_phy *phy,
 			return err;
 	}
 
-	if (enable && vif->bss_conf.bssid_indicator) {
-		struct {
-			struct {
-				u8 bss_idx;
-				u8 pad[3];
-			} __packed hdr;
-			struct bss_info_uni_mbssid mbssid;
-		} mbssid_req = {
-			.hdr = {
-				.bss_idx = mvif->idx,
-			},
-			.mbssid = {
-				.tag = cpu_to_le16(UNI_BSS_INFO_11V_MBSSID),
-				.len = cpu_to_le16(sizeof(struct bss_info_uni_mbssid)),
-				.max_indicator = vif->bss_conf.bssid_indicator,
-				.mbss_idx =  vif->bss_conf.bssid_index,
-			},
-		};
-
-		err = mt76_mcu_send_msg(mdev, MCU_UNI_CMD(BSS_INFO_UPDATE),
-					&mbssid_req, sizeof(mbssid_req), true);
-		if (err < 0)
-			return err;
-	}
-
 	return mt76_connac_mcu_uni_set_chctx(phy, mvif, ctx);
 }
 EXPORT_SYMBOL_GPL(mt76_connac_mcu_uni_add_bss);
-
-void mt76_connac_mcu_build_rnr_scan_param(struct mt76_dev *mdev,
-					  struct cfg80211_scan_request *sreq)
-{
-	struct ieee80211_channel **scan_list = sreq->channels;
-	int i, bssid_index = 0;
-
-	/* clear 6G active Scan BSSID table */
-	memset(&mdev->rnr, 0, sizeof(mdev->rnr));
-
-	for (i = 0; i < sreq->n_6ghz_params; i++) {
-		u8 ch_idx = sreq->scan_6ghz_params[i].channel_idx;
-		int k = 0;
-
-		/* Remove the duplicated BSSID */
-		for (k = 0; k < bssid_index; k++) {
-			if (!memcmp(&mdev->rnr.bssid[k],
-				    sreq->scan_6ghz_params[i].bssid,
-				    ETH_ALEN))
-				break;
-		}
-
-		if (k == bssid_index &&
-		    bssid_index < MT76_RNR_SCAN_MAX_BSSIDS) {
-			memcpy(&mdev->rnr.bssid[bssid_index++],
-			       sreq->scan_6ghz_params[i].bssid, ETH_ALEN);
-			mdev->rnr.channel[k] = scan_list[ch_idx]->hw_value;
-		}
-	}
-
-	mdev->rnr.bssid_num = bssid_index;
-
-	if (sreq->flags & NL80211_SCAN_FLAG_RANDOM_ADDR) {
-		memcpy(mdev->rnr.random_mac, sreq->mac_addr, ETH_ALEN);
-		mdev->rnr.sreq_flag = sreq->flags;
-	}
-}
-EXPORT_SYMBOL_GPL(mt76_connac_mcu_build_rnr_scan_param);
 
 #define MT76_CONNAC_SCAN_CHANNEL_TIME		60
 int mt76_connac_mcu_hw_scan(struct mt76_phy *phy, struct ieee80211_vif *vif,
@@ -1769,8 +1703,8 @@ int mt76_connac_mcu_hw_scan(struct mt76_phy *phy, struct ieee80211_vif *vif,
 		if (!sreq->ssids[i].ssid_len)
 			continue;
 
-		req->ssids[n_ssids].ssid_len = cpu_to_le32(sreq->ssids[i].ssid_len);
-		memcpy(req->ssids[n_ssids].ssid, sreq->ssids[i].ssid,
+		req->ssids[i].ssid_len = cpu_to_le32(sreq->ssids[i].ssid_len);
+		memcpy(req->ssids[i].ssid, sreq->ssids[i].ssid,
 		       sreq->ssids[i].ssid_len);
 		n_ssids++;
 	}
@@ -1978,7 +1912,7 @@ int mt76_connac_mcu_chip_config(struct mt76_dev *dev)
 		.resp_type = 0,
 	};
 
-	strscpy(req.data, "assert");
+	memcpy(req.data, "assert", 7);
 
 	return mt76_mcu_send_msg(dev, MCU_CE_CMD(CHIP_CONFIG),
 				 &req, sizeof(req), false);
@@ -2768,16 +2702,12 @@ int mt76_connac_mcu_add_key(struct mt76_dev *dev, struct ieee80211_vif *vif,
 		return PTR_ERR(skb);
 
 	ret = mt76_connac_mcu_sta_key_tlv(sta_key_conf, skb, key, cmd);
-	if (ret) {
-		dev_kfree_skb(skb);
+	if (ret)
 		return ret;
-	}
 
 	ret = mt76_connac_mcu_sta_wed_update(dev, skb);
-	if (ret) {
-		dev_kfree_skb(skb);
+	if (ret)
 		return ret;
-	}
 
 	return mt76_mcu_skb_send_msg(dev, skb, mcu_cmd, true);
 }
@@ -3027,7 +2957,7 @@ int mt76_connac2_load_ram(struct mt76_dev *dev, const char *fw_wm,
 	}
 
 	hdr = (const void *)(fw->data + fw->size - sizeof(*hdr));
-	dev_info(dev->dev, "WM Firmware Version: %.10s, Build Time: %.15s",
+	dev_info(dev->dev, "WM Firmware Version: %.10s, Build Time: %.15s\n",
 		 hdr->fw_ver, hdr->build_date);
 
 	ret = mt76_connac_mcu_send_ram_firmware(dev, hdr, fw->data, false);
@@ -3056,7 +2986,7 @@ int mt76_connac2_load_ram(struct mt76_dev *dev, const char *fw_wm,
 	}
 
 	hdr = (const void *)(fw->data + fw->size - sizeof(*hdr));
-	dev_info(dev->dev, "WA Firmware Version: %.10s, Build Time: %.15s",
+	dev_info(dev->dev, "WA Firmware Version: %.10s, Build Time: %.15s\n",
 		 hdr->fw_ver, hdr->build_date);
 
 	ret = mt76_connac_mcu_send_ram_firmware(dev, hdr, fw->data, true);
@@ -3132,7 +3062,7 @@ int mt76_connac2_load_patch(struct mt76_dev *dev, const char *fw_name)
 	}
 
 	hdr = (const void *)fw->data;
-	dev_info(dev->dev, "HW/SW Version: 0x%x, Build Time: %.16s",
+	dev_info(dev->dev, "HW/SW Version: 0x%x, Build Time: %.16s\n",
 		 be32_to_cpu(hdr->hw_sw_ver), hdr->build_date);
 
 	for (i = 0; i < be32_to_cpu(hdr->desc.n_region); i++) {

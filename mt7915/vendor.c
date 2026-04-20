@@ -4,7 +4,6 @@
  */
 
 #include <net/netlink.h>
-#include <net/cfg80211.h>
 
 #include "mt7915.h"
 #include "mcu.h"
@@ -12,167 +11,16 @@
 
 static const struct nla_policy
 csi_ctrl_policy[NUM_MTK_VENDOR_ATTRS_CSI_CTRL] = {
-	[MTK_VENDOR_ATTR_CSI_CTRL_CFG] = {.type = NLA_UNSPEC },
-	[MTK_VENDOR_ATTR_CSI_CTRL_CFG_MODE] = { .type = NLA_UNSPEC },
-	[MTK_VENDOR_ATTR_CSI_CTRL_CFG_TYPE] = { .type = NLA_UNSPEC },
-	[MTK_VENDOR_ATTR_CSI_CTRL_CFG_VAL1] = { .type = NLA_UNSPEC },
-	[MTK_VENDOR_ATTR_CSI_CTRL_CFG_VAL2] = { .type = NLA_UNSPEC },
-	[MTK_VENDOR_ATTR_CSI_CTRL_MAC_ADDR] = { .type = NLA_UNSPEC },
-	[MTK_VENDOR_ATTR_CSI_CTRL_INTERVAL] = { .type = NLA_UNSPEC },
-	[MTK_VENDOR_ATTR_CSI_CTRL_DUMP_NUM] = { .type = NLA_UNSPEC },
-	[MTK_VENDOR_ATTR_CSI_CTRL_DATA] = { .type = NLA_UNSPEC },
-	[MTK_VENDOR_ATTR_CSI_TIMER_ENABLE] = { .type = NLA_U32 },
-	[MTK_VENDOR_ATTR_CSI_TIMER_INTERVAL] = { .type = NLA_U32 },
-	[MTK_VENDOR_ATTR_CSI_STATIC_LIST] = { .type = NLA_UNSPEC },
-	[MTK_VENDOR_ATTR_CSI_STATIC_ADD] = { .type = NLA_UNSPEC },
-	[MTK_VENDOR_ATTR_CSI_STATIC_DEL] = { .type = NLA_UNSPEC },
-	[MTK_VENDOR_ATTR_CSI_FORCE_MODE] = { .type = NLA_U32 },
+	[MTK_VENDOR_ATTR_CSI_CTRL_CFG] = {.type = NLA_NESTED },
+	[MTK_VENDOR_ATTR_CSI_CTRL_CFG_MODE] = { .type = NLA_U8 },
+	[MTK_VENDOR_ATTR_CSI_CTRL_CFG_TYPE] = { .type = NLA_U8 },
+	[MTK_VENDOR_ATTR_CSI_CTRL_CFG_VAL1] = { .type = NLA_U8 },
+	[MTK_VENDOR_ATTR_CSI_CTRL_CFG_VAL2] = { .type = NLA_U8 },
+	[MTK_VENDOR_ATTR_CSI_CTRL_MAC_ADDR] = { .type = NLA_NESTED },
+	[MTK_VENDOR_ATTR_CSI_CTRL_INTERVAL] = { .type = NLA_U32 },
+	[MTK_VENDOR_ATTR_CSI_CTRL_DUMP_NUM] = { .type = NLA_U16 },
+	[MTK_VENDOR_ATTR_CSI_CTRL_DATA] = { .type = NLA_NESTED },
 };
-
-static void mt7915_csi_timer_callback(struct timer_list *t)
-{
-	struct mt7915_phy *phy = from_timer(phy, t, csi.csi_timer);
-	struct mt7915_static_dev *static_dev;
-	u8 mac_addr[ETH_ALEN];
-
-	if (!phy->csi.timer_enabled || !phy->csi.enable)
-		return;
-
-	spin_lock_bh(&phy->csi.static_lock);
-	list_for_each_entry(static_dev, &phy->csi.static_list, list) {
-		memcpy(mac_addr, static_dev->addr, ETH_ALEN);
-		mt7915_mcu_set_csi(phy, 1, 5, 1, 0, mac_addr);
-	}
-	spin_unlock_bh(&phy->csi.static_lock);
-
-	if (phy->csi.timer_running)
-		mod_timer(&phy->csi.csi_timer,
-			  jiffies + msecs_to_jiffies(phy->csi.timer_interval_ms));
-}
-
-static void mt7915_force_timer_callback(struct timer_list *t)
-{
-	struct mt7915_phy *phy = from_timer(phy, t, csi.force_timer);
-
-	if (!phy->csi.force_mode || !phy->csi.enable)
-		return;
-
-	mt7915_mcu_set_csi(phy, 1, 5, 1, 0, NULL);
-
-	if (phy->csi.timer_running)
-		mod_timer(&phy->csi.force_timer,
-			  jiffies + msecs_to_jiffies(phy->csi.force_interval));
-}
-
-static struct mt7915_static_dev *
-mt7915_csi_find_static_dev(struct mt7915_phy *phy, const u8 *addr)
-{
-	struct mt7915_static_dev *entry;
-
-	list_for_each_entry(entry, &phy->csi.static_list, list) {
-		if (ether_addr_equal(entry->addr, addr))
-			return entry;
-	}
-	return NULL;
-}
-
-static int mt7915_csi_static_add(struct mt7915_phy *phy, const u8 *addr)
-{
-	struct mt7915_static_dev *dev;
-	unsigned long flags;
-
-	if (!addr || is_zero_ether_addr(addr))
-		return -EINVAL;
-
-	spin_lock_irqsave(&phy->csi.static_lock, flags);
-
-	if (mt7915_csi_find_static_dev(phy, addr)) {
-		spin_unlock_irqrestore(&phy->csi.static_lock, flags);
-		return -EEXIST;
-	}
-
-	dev = kmalloc(sizeof(*dev), GFP_ATOMIC);
-	if (!dev) {
-		spin_unlock_irqrestore(&phy->csi.static_lock, flags);
-		return -ENOMEM;
-	}
-
-	memcpy(dev->addr, addr, ETH_ALEN);
-	dev->active = true;
-	list_add_tail(&dev->list, &phy->csi.static_list);
-	phy->csi.static_count++;
-
-	spin_unlock_irqrestore(&phy->csi.static_lock, flags);
-
-	dev_info(phy->mt76->dev, "CSI: added static device %pM (count=%d)\n",
-		 addr, phy->csi.static_count);
-	return 0;
-}
-
-static int mt7915_csi_static_del(struct mt7915_phy *phy, const u8 *addr)
-{
-	struct mt7915_static_dev *entry, *tmp;
-	unsigned long flags;
-	bool found = false;
-
-	if (!addr)
-		return -EINVAL;
-
-	spin_lock_irqsave(&phy->csi.static_lock, flags);
-	list_for_each_entry_safe(entry, tmp, &phy->csi.static_list, list) {
-		if (ether_addr_equal(entry->addr, addr) ||
-		    (addr[0] == 0xff && addr[1] == 0xff)) {
-			list_del(&entry->list);
-			kfree(entry);
-			phy->csi.static_count--;
-			found = true;
-			if (addr[0] != 0xff || addr[1] != 0xff)
-				break;
-		}
-	}
-	spin_unlock_irqrestore(&phy->csi.static_lock, flags);
-
-	if (found)
-		dev_info(phy->mt76->dev, "CSI: removed static device %pM\n", addr);
-
-	return found ? 0 : -ENOENT;
-}
-
-static void mt7915_csi_timer_start(struct mt7915_phy *phy)
-{
-	if (phy->csi.timer_running)
-		return;
-
-	phy->csi.timer_running = true;
-	mod_timer(&phy->csi.csi_timer,
-		  jiffies + msecs_to_jiffies(phy->csi.timer_interval_ms));
-	dev_info(phy->mt76->dev, "CSI: timer started (interval=%dms)\n",
-		 phy->csi.timer_interval_ms);
-}
-
-static void mt7915_csi_timer_stop(struct mt7915_phy *phy)
-{
-	phy->csi.timer_running = false;
-	del_timer_sync(&phy->csi.csi_timer);
-	dev_info(phy->mt76->dev, "CSI: timer stopped\n");
-}
-
-static void mt7915_force_timer_start(struct mt7915_phy *phy)
-{
-	if (phy->csi.force_interval == 0)
-		phy->csi.force_interval = 10;
-
-	mod_timer(&phy->csi.force_timer,
-		  jiffies + msecs_to_jiffies(phy->csi.force_interval));
-	dev_info(phy->mt76->dev, "CSI: force mode started (interval=%dms)\n",
-		 phy->csi.force_interval);
-}
-
-static void mt7915_force_timer_stop(struct mt7915_phy *phy)
-{
-	del_timer_sync(&phy->csi.force_timer);
-	dev_info(phy->mt76->dev, "CSI: force mode stopped\n");
-}
 
 struct csi_null_tone {
 	u8 start;
@@ -329,111 +177,51 @@ static inline u8 csi_group_idx(u8 mode, u8 ch_bw, u8 data_bw, u8 pri_ch_idx)
 		return mode * 11 + ch_bw * ch_bw + (data_bw + 1) * 2 + pri_ch_idx;
 }
 
-static u32 mt7915_vendor_get_u32_default(struct nlattr **tb, int attr, u32 default_val)
-{
-	if (!tb[attr])
-		return default_val;
-
-	if (nla_len(tb[attr]) == sizeof(u8))
-		return nla_get_u8(tb[attr]);
-	if (nla_len(tb[attr]) == sizeof(u16))
-		return nla_get_u16(tb[attr]);
-	if (nla_len(tb[attr]) == sizeof(u32))
-		return nla_get_u32(tb[attr]);
-
-	return default_val;
-}
-
 static int mt7915_vendor_csi_ctrl(struct wiphy *wiphy,
 				  struct wireless_dev *wdev,
 				  const void *data,
 				  int data_len)
 {
-	pr_emerg("CSI: !!! CHEGOU NA MINHA FUNCAO DOIT !!!\n");
 	struct ieee80211_hw *hw = wiphy_to_ieee80211_hw(wiphy);
 	struct mt7915_phy *phy = mt7915_hw_phy(hw);
 	struct nlattr *tb[NUM_MTK_VENDOR_ATTRS_CSI_CTRL];
-	u8 mode = 0, type = 0, v1 = 0, v2 = 0;
-	u8 mac_addr[ETH_ALEN] = {};
-	bool has_cfg = false;
 	int err;
 
-	dev_info(wiphy_dev(wiphy), "CSI: vendor_csi_ctrl chamado! len=%d\n", data_len);
-
 	err = nla_parse(tb, MTK_VENDOR_ATTR_CSI_CTRL_MAX, data, data_len,
-			NULL, NULL);
-	if (err) {
-		dev_err(wiphy_dev(wiphy), "CSI: erro no nla_parse = %d\n", err);
+			csi_ctrl_policy, NULL);
+	if (err)
 		return err;
-	}
 
-	/* Try to get from top level first */
-	if (tb[MTK_VENDOR_ATTR_CSI_CTRL_CFG_MODE]) {
-		mode = mt7915_vendor_get_u32_default(tb, MTK_VENDOR_ATTR_CSI_CTRL_CFG_MODE, 0);
-		has_cfg = true;
-	}
-	if (tb[MTK_VENDOR_ATTR_CSI_CTRL_CFG_TYPE]) {
-		type = mt7915_vendor_get_u32_default(tb, MTK_VENDOR_ATTR_CSI_CTRL_CFG_TYPE, 0);
-		has_cfg = true;
-	}
-	if (tb[MTK_VENDOR_ATTR_CSI_CTRL_CFG_VAL1]) {
-		v1 = mt7915_vendor_get_u32_default(tb, MTK_VENDOR_ATTR_CSI_CTRL_CFG_VAL1, 0);
-		has_cfg = true;
-	}
-	if (tb[MTK_VENDOR_ATTR_CSI_CTRL_CFG_VAL2]) {
-		v2 = mt7915_vendor_get_u32_default(tb, MTK_VENDOR_ATTR_CSI_CTRL_CFG_VAL2, 0);
-		has_cfg = true;
-	}
-
-	/* Overwrite with nested if present */
 	if (tb[MTK_VENDOR_ATTR_CSI_CTRL_CFG]) {
+		u8 mode = 0, type = 0, v1 = 0, v2 = 0;
+		u8 mac_addr[ETH_ALEN] = {};
 		struct nlattr *cur;
 		int rem;
 
-		dev_info(wiphy_dev(wiphy), "CSI: found nested CFG attribute\n");
 		nla_for_each_nested(cur, tb[MTK_VENDOR_ATTR_CSI_CTRL_CFG], rem) {
-			u32 val = 0;
-			if (nla_len(cur) == 1) val = nla_get_u8(cur);
-			else if (nla_len(cur) == 2) val = nla_get_u16(cur);
-			else if (nla_len(cur) == 4) val = nla_get_u32(cur);
-
 			switch(nla_type(cur)) {
 			case MTK_VENDOR_ATTR_CSI_CTRL_CFG_MODE:
-				mode = val;
-				has_cfg = true;
+				mode = nla_get_u8(cur);
 				break;
 			case MTK_VENDOR_ATTR_CSI_CTRL_CFG_TYPE:
-				type = val;
-				has_cfg = true;
+				type = nla_get_u8(cur);
 				break;
 			case MTK_VENDOR_ATTR_CSI_CTRL_CFG_VAL1:
-				v1 = val;
-				has_cfg = true;
+				v1 = nla_get_u8(cur);
 				break;
 			case MTK_VENDOR_ATTR_CSI_CTRL_CFG_VAL2:
-				v2 = val;
-				has_cfg = true;
+				v2 = nla_get_u8(cur);
 				break;
+			default:
+				return -EINVAL;
 			};
 		}
-	}
-
-	if (has_cfg) {
-		dev_info(wiphy_dev(wiphy), "CSI: config parsed - mode=%d type=%d v1=%d v2=%d\n",
-			 mode, type, v1, v2);
 
 		if (tb[MTK_VENDOR_ATTR_CSI_CTRL_MAC_ADDR]) {
-			if (nla_len(tb[MTK_VENDOR_ATTR_CSI_CTRL_MAC_ADDR]) == ETH_ALEN) {
-				memcpy(mac_addr, nla_data(tb[MTK_VENDOR_ATTR_CSI_CTRL_MAC_ADDR]), ETH_ALEN);
-				dev_info(wiphy_dev(wiphy), "CSI: MAC addr parsed from binary\n");
-			} else {
-				struct nlattr *cur;
-				int rem, idx = 0;
-				nla_for_each_nested(cur, tb[MTK_VENDOR_ATTR_CSI_CTRL_MAC_ADDR], rem) {
-					if (idx < ETH_ALEN)
-						mac_addr[idx++] = nla_get_u8(cur);
-				}
-				dev_info(wiphy_dev(wiphy), "CSI: MAC addr parsed from nested\n");
+			int idx = 0;
+
+			nla_for_each_nested(cur, tb[MTK_VENDOR_ATTR_CSI_CTRL_MAC_ADDR], rem) {
+				mac_addr[idx++] = nla_get_u8(cur);
 			}
 		}
 
@@ -469,63 +257,6 @@ static int mt7915_vendor_csi_ctrl(struct wiphy *wiphy,
 
 	if (tb[MTK_VENDOR_ATTR_CSI_CTRL_INTERVAL])
 		phy->csi.interval = nla_get_u32(tb[MTK_VENDOR_ATTR_CSI_CTRL_INTERVAL]);
-
-	if (tb[MTK_VENDOR_ATTR_CSI_TIMER_ENABLE]) {
-		u32 enable = nla_get_u32(tb[MTK_VENDOR_ATTR_CSI_TIMER_ENABLE]);
-		
-		phy->csi.timer_enabled = !!enable;
-		phy->csi.timer_interval_ms = phy->csi.timer_interval_ms ?: 10;
-		
-		if (enable) {
-			mt7915_csi_timer_start(phy);
-		} else {
-			mt7915_csi_timer_stop(phy);
-		}
-	}
-
-	if (tb[MTK_VENDOR_ATTR_CSI_TIMER_INTERVAL]) {
-		u32 interval = nla_get_u32(tb[MTK_VENDOR_ATTR_CSI_TIMER_INTERVAL]);
-		if (interval > 0) {
-			phy->csi.timer_interval_ms = interval;
-			if (phy->csi.timer_running)
-				mt7915_csi_timer_start(phy);
-		}
-	}
-
-	if (tb[MTK_VENDOR_ATTR_CSI_STATIC_ADD]) {
-		struct nlattr *attr = tb[MTK_VENDOR_ATTR_CSI_STATIC_ADD];
-		u8 addr[ETH_ALEN];
-		
-		if (nla_len(attr) == ETH_ALEN) {
-			memcpy(addr, nla_data(attr), ETH_ALEN);
-			mt7915_csi_static_add(phy, addr);
-		}
-	}
-
-	if (tb[MTK_VENDOR_ATTR_CSI_STATIC_DEL]) {
-		struct nlattr *attr = tb[MTK_VENDOR_ATTR_CSI_STATIC_DEL];
-		u8 addr[ETH_ALEN];
-		
-		if (nla_len(attr) == ETH_ALEN) {
-			memcpy(addr, nla_data(attr), ETH_ALEN);
-			mt7915_csi_static_del(phy, addr);
-		} else if (nla_len(attr) == 1 && nla_get_u8(attr) == 0xff) {
-			u8 broadcast[ETH_ALEN] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
-			mt7915_csi_static_del(phy, broadcast);
-		}
-	}
-
-	if (tb[MTK_VENDOR_ATTR_CSI_FORCE_MODE]) {
-		u32 force = nla_get_u32(tb[MTK_VENDOR_ATTR_CSI_FORCE_MODE]);
-		
-		phy->csi.force_mode = !!force;
-		if (force) {
-			phy->csi.force_interval = phy->csi.force_interval ?: 10;
-			mt7915_force_timer_start(phy);
-		} else {
-			mt7915_force_timer_stop(phy);
-		}
-	}
 
 	return 0;
 }
@@ -598,9 +329,9 @@ mt7915_vendor_csi_tone_mask(struct mt7915_phy *phy, struct csi_data *csi)
 
 		if (end) {
 			memmove(&csi->data_i[dest], &csi->data_i[start],
-				(end - start + 1) * 2);
+				end - start + 1);
 			memmove(&csi->data_q[dest], &csi->data_q[start],
-				(end - start + 1) * 2);
+				end - start + 1);
 		} else {
 			csi->data_i[dest] = csi->data_i[start];
 			csi->data_q[dest] = csi->data_q[start];
@@ -628,14 +359,12 @@ mt7915_vendor_csi_ctrl_dump(struct wiphy *wiphy, struct wireless_dev *wdev,
 	if (data) {
 		err = nla_parse(tb, MTK_VENDOR_ATTR_CSI_CTRL_MAX, data, data_len,
 				csi_ctrl_policy, NULL);
-		if (err) {
-			dev_err(wiphy_dev(wiphy), "CSI dump: erro no nla_parse = %d\n", err);
+		if (err)
 			return err;
-		}
 	}
 
 	if (!(*storage & RESERVED_SET) && tb[MTK_VENDOR_ATTR_CSI_CTRL_DUMP_NUM]) {
-		*storage = mt7915_vendor_get_u32_default(tb, MTK_VENDOR_ATTR_CSI_CTRL_DUMP_NUM, 0);
+		*storage = nla_get_u16(tb[MTK_VENDOR_ATTR_CSI_CTRL_DUMP_NUM]);
 		*storage |= RESERVED_SET;
 	}
 
@@ -707,13 +436,12 @@ static const struct wiphy_vendor_command mt7915_vendor_commands[] = {
 			.vendor_id = MTK_NL80211_VENDOR_ID,
 			.subcmd = MTK_NL80211_VENDOR_SUBCMD_CSI_CTRL,
 		},
-		.flags = WIPHY_VENDOR_CMD_NEED_WDEV |
-			 WIPHY_VENDOR_CMD_NEED_NETDEV |
+		.flags = WIPHY_VENDOR_CMD_NEED_NETDEV |
 			 WIPHY_VENDOR_CMD_NEED_RUNNING,
 		.doit = mt7915_vendor_csi_ctrl,
 		.dumpit = mt7915_vendor_csi_ctrl_dump,
-                .policy = VENDOR_CMD_RAW_DATA,
-                .maxattr = 0,
+		.policy = csi_ctrl_policy,
+		.maxattr = MTK_VENDOR_ATTR_CSI_CTRL_MAX,
 	}
 };
 

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-3-Clause-Clear */
+/* SPDX-License-Identifier: ISC */
 /* Copyright (C) 2020 MediaTek Inc. */
 
 #ifndef __MT7915_H
@@ -9,6 +9,7 @@
 #include "../mt76_connac.h"
 #include "regs.h"
 
+#define MTK_DEBUG 1
 #define MT7915_MAX_INTERFACES		19
 #define MT7915_WTBL_SIZE		288
 #define MT7916_WTBL_SIZE		544
@@ -70,7 +71,6 @@
 #define MT7915_CDEV_THROTTLE_MAX	99
 
 #define MT7915_SKU_RATE_NUM		161
-#define MT7915_SKU_PATH_NUM		185
 
 #define MT7915_MAX_TWT_AGRT		16
 #define MT7915_MAX_STA_TWT_AGRT		8
@@ -83,8 +83,6 @@
 #define MT7915_MAX_TEMP_IDX		1
 #define MT7915_CRIT_TEMP		110
 #define MT7915_MAX_TEMP			120
-
-#define MT7915_RTS_LEN_THRES		0x92b
 
 struct mt7915_vif;
 struct mt7915_sta;
@@ -218,6 +216,8 @@ struct mt7915_phy {
 	s16 coverage_class;
 	u8 slottime;
 
+	u8 rdd_state;
+
 	u32 trb_ts;
 
 	u32 rx_ampdu_ts;
@@ -225,9 +225,6 @@ struct mt7915_phy {
 
 	struct mt76_mib_stats mib;
 	struct mt76_channel_state state_ts;
-
-	bool sku_limit_en:1;
-	bool sku_path_en:1;
 
 #ifdef CONFIG_NL80211_TESTMODE
 	struct {
@@ -243,6 +240,7 @@ struct mt7915_phy {
 	} test;
 #endif
 
+#ifdef CONFIG_MTK_VENDOR
 	struct {
 		struct list_head csi_list;
 		spinlock_t csi_lock;
@@ -253,30 +251,17 @@ struct mt7915_phy {
 
 		u32 interval;
 		u32 last_record;
-		
-		/* Continuous collection */
-		struct timer_list csi_timer;
-		u32 timer_interval_ms;
-		bool timer_enabled;
-		bool timer_running;
-		
-		/* Static device list */
-		struct list_head static_list;
-		spinlock_t static_lock;
-		u32 static_count;
-		
-		/* Force mode for raw collection */
-		bool force_mode;
-		u32 force_interval;
-		struct timer_list force_timer;
 	} csi;
+#endif
 };
 
-struct mt7915_static_dev {
-	struct list_head list;
-	u8 addr[ETH_ALEN];
-	bool active;
+#ifdef MTK_DEBUG
+enum {
+	ADIE0,
+	ADIE1,
+	ADIE_MAX_CNT,
 };
+#endif
 
 struct mt7915_dev {
 	union { /* must be first */
@@ -360,6 +345,33 @@ struct mt7915_dev {
 	struct reset_control *rstc;
 	void __iomem *dcm;
 	void __iomem *sku;
+
+#ifdef MTK_DEBUG
+	u16 wlan_idx;
+	struct {
+		u32 fixed_rate;
+		u32 l1debugfs_reg;
+		u32 l2debugfs_reg;
+		u32 mac_reg;
+		u32 fw_dbg_module;
+		u8 fw_dbg_lv;
+		u32 bcn_total_cnt[2];
+		u16 fwlog_seq;
+		bool dump_mcu_pkt;
+		bool dump_txd;
+		bool dump_tx_pkt;
+		bool dump_rx_pkt;
+		bool dump_rx_raw;
+		u32 token_idx;
+		u8 sku_disable;
+	} dbg;
+	const struct mt7915_dbg_reg_desc *dbg_reg;
+
+	struct {
+		u16 id;
+		u16 version;
+	} adie[ADIE_MAX_CNT];
+#endif
 };
 
 enum {
@@ -369,10 +381,10 @@ enum {
 	__MT_WFDMA_MAX,
 };
 
-enum rdd_idx {
-	MT_RDD_IDX_BAND0,	/* RDD idx for band idx 0 (single-band) */
-	MT_RDD_IDX_BAND1,	/* RDD idx for band idx 1 */
-	MT_RDD_IDX_BACKGROUND,	/* RDD idx for background chain */
+enum {
+	MT_RX_SEL0,
+	MT_RX_SEL1,
+	MT_RX_SEL2, /* monitor chain */
 };
 
 enum mt7915_rdd_cmd {
@@ -391,18 +403,6 @@ enum mt7915_rdd_cmd {
 	RDD_RESUME_BF,
 	RDD_IRQ_OFF,
 };
-
-static inline int
-mt7915_get_rdd_idx(struct mt7915_phy *phy, bool is_background)
-{
-	if (!phy->mt76->cap.has_5ghz)
-		return -1;
-
-	if (is_background)
-		return MT_RDD_IDX_BACKGROUND;
-
-	return phy->mt76->band_idx;
-}
 
 static inline struct mt7915_phy *
 mt7915_hw_phy(struct ieee80211_hw *hw)
@@ -475,7 +475,6 @@ int mt7915_eeprom_get_target_power(struct mt7915_dev *dev,
 				   struct ieee80211_channel *chan,
 				   u8 chain_idx);
 s8 mt7915_eeprom_get_power_delta(struct mt7915_dev *dev, int band);
-bool mt7915_eeprom_has_background_radar(struct mt7915_dev *dev);
 int mt7915_dma_init(struct mt7915_dev *dev, struct mt7915_phy *phy2);
 void mt7915_dma_prefetch(struct mt7915_dev *dev);
 void mt7915_dma_cleanup(struct mt7915_dev *dev);
@@ -495,16 +494,8 @@ int mt7915_mcu_add_dev_info(struct mt7915_phy *phy,
 			    struct ieee80211_vif *vif, bool enable);
 int mt7915_mcu_add_bss_info(struct mt7915_phy *phy,
 			    struct ieee80211_vif *vif, int enable);
-int __mt7915_mcu_add_sta(struct mt7915_dev *dev, struct ieee80211_vif *vif,
-			 struct ieee80211_sta *sta, struct mt76_wcid *wcid,
-			 int conn_state, bool newly);
-static inline int
-mt7915_mcu_add_sta(struct mt7915_dev *dev, struct ieee80211_vif *vif,
-		   struct ieee80211_sta *sta, int conn_state, bool newly)
-{
-	return __mt7915_mcu_add_sta(dev, vif, sta, NULL, conn_state, newly);
-}
-
+int mt7915_mcu_add_sta(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+		       struct ieee80211_sta *sta, int conn_state, bool newly);
 int mt7915_mcu_add_tx_ba(struct mt7915_dev *dev,
 			 struct ieee80211_ampdu_params *params,
 			 bool add);
@@ -517,13 +508,10 @@ int mt7915_mcu_add_inband_discov(struct mt7915_dev *dev, struct ieee80211_vif *v
 				 u32 changed);
 int mt7915_mcu_add_beacon(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 			  int enable, u32 changed);
-int mt7915_mcu_set_protection(struct mt7915_phy *phy, struct ieee80211_vif *vif,
-			      u8 ht_mode, bool use_cts_prot);
 int mt7915_mcu_add_obss_spr(struct mt7915_phy *phy, struct ieee80211_vif *vif,
 			    struct ieee80211_he_obss_pd *he_obss_pd);
 int mt7915_mcu_add_rate_ctrl(struct mt7915_dev *dev, struct ieee80211_vif *vif,
-			     struct ieee80211_sta *sta, struct mt76_wcid *wcid,
-			     bool changed);
+			     struct ieee80211_sta *sta, bool changed);
 int mt7915_mcu_add_smps(struct mt7915_dev *dev, struct ieee80211_vif *vif,
 			struct ieee80211_sta *sta);
 int mt7915_set_channel(struct mt76_phy *mphy);
@@ -533,20 +521,18 @@ int mt7915_mcu_update_edca(struct mt7915_dev *dev, void *req);
 int mt7915_mcu_set_fixed_rate_ctrl(struct mt7915_dev *dev,
 				   struct ieee80211_vif *vif,
 				   struct ieee80211_sta *sta,
-				   struct mt76_wcid *wcid,
 				   void *data, u32 field);
 int mt7915_mcu_set_eeprom(struct mt7915_dev *dev);
-int mt7915_mcu_get_eeprom(struct mt7915_dev *dev, u32 offset, u8 *read_buf);
+int mt7915_mcu_get_eeprom(struct mt7915_dev *dev, u32 offset);
 int mt7915_mcu_get_eeprom_free_block(struct mt7915_dev *dev, u8 *block_num);
 int mt7915_mcu_set_mac(struct mt7915_dev *dev, int band, bool enable,
 		       bool hdr_trans);
 int mt7915_mcu_set_test_param(struct mt7915_dev *dev, u8 param, bool test_mode,
 			      u8 en);
 int mt7915_mcu_set_ser(struct mt7915_dev *dev, u8 action, u8 set, u8 band);
-int mt7915_mcu_set_sku_en(struct mt7915_phy *phy);
+int mt7915_mcu_set_sku_en(struct mt7915_phy *phy, bool enable);
 int mt7915_mcu_set_txpower_sku(struct mt7915_phy *phy);
-int mt7915_mcu_get_txpower_sku(struct mt7915_phy *phy, s8 *txpower, int len,
-			       u8 category);
+int mt7915_mcu_get_txpower_sku(struct mt7915_phy *phy, s8 *txpower, int len);
 int mt7915_mcu_set_txpower_frame_min(struct mt7915_phy *phy, s8 txpower);
 int mt7915_mcu_set_txpower_frame(struct mt7915_phy *phy,
 				 struct ieee80211_vif *vif,
@@ -575,10 +561,6 @@ int mt7915_mcu_fw_log_2_host(struct mt7915_dev *dev, u8 type, u8 ctrl);
 int mt7915_mcu_fw_dbg_ctrl(struct mt7915_dev *dev, u32 module, u8 level);
 void mt7915_mcu_rx_event(struct mt7915_dev *dev, struct sk_buff *skb);
 void mt7915_mcu_exit(struct mt7915_dev *dev);
-
-void mt7915_vendor_register(struct mt7915_phy *phy);
-int mt7915_mcu_set_csi(struct mt7915_phy *phy, u8 mode,
-			u8 cfg, u8 v1, u32 v2, u8 *mac_addr);
 
 static inline u16 mt7915_wtbl_size(struct mt7915_dev *dev)
 {
@@ -669,5 +651,31 @@ void mt7915_sta_add_debugfs(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 #endif
 int mt7915_mmio_wed_init(struct mt7915_dev *dev, void *pdev_ptr,
 			 bool pci, int *irq);
+
+#ifdef CONFIG_MTK_VENDOR
+void mt7915_vendor_register(struct mt7915_phy *phy);
+int mt7915_mcu_set_csi(struct mt7915_phy *phy, u8 mode,
+			u8 cfg, u8 v1, u32 v2, u8 *mac_addr);
+#endif
+
+#ifdef MTK_DEBUG
+int mt7915_mtk_init_debugfs(struct mt7915_phy *phy, struct dentry *dir);
+int mt7915_dbg_mcu_wa_cmd(struct mt7915_dev *dev, int cmd, u32 a1, u32 a2, u32 a3, bool wait_resp);
+int mt7915_mcu_set_red(struct mt7915_dev *dev, bool enabled);
+void mt7915_dump_tmac_info(u8 *tmac_info);
+int mt7915_mcu_set_txpower_level(struct mt7915_phy *phy, u8 drop_level);
+void mt7915_packet_log_to_host(struct mt7915_dev *dev, const void *data, int len, int type, int des_len);
+int mt7915_mcu_set_amsdu_algo(struct mt7915_dev *dev, u16 wcid, u8 enable);
+
+#define PKT_BIN_DEBUG_MAGIC	0xc8763123
+enum {
+	PKT_BIN_DEBUG_MCU,
+	PKT_BIN_DEBUG_TXD,
+	PKT_BIN_DEBUG_TX,
+	PKT_BIN_DEBUG_RX,
+	PKT_BIN_DEBUG_RX_RAW,
+};
+
+#endif
 
 #endif

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: BSD-3-Clause-Clear
+# SPDX-License-Identifier: GPL-2.0-only
 EXTRA_CFLAGS += -Werror -DCONFIG_MT76_LEDS
 obj-m += mt7603e.o
 

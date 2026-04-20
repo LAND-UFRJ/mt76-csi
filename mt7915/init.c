@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-3-Clause-Clear
+// SPDX-License-Identifier: ISC
 /* Copyright (C) 2020 MediaTek Inc. */
 
 #include <linux/etherdevice.h>
@@ -285,12 +285,10 @@ static void __mt7915_init_txpower(struct mt7915_phy *phy,
 {
 	struct mt7915_dev *dev = phy->dev;
 	int i, n_chains = hweight16(phy->mt76->chainmask);
-	int path_delta = mt76_tx_power_path_delta(n_chains);
+	int nss_delta = mt76_tx_power_nss_delta(n_chains);
 	int pwr_delta = mt7915_eeprom_get_power_delta(dev, sband->band);
 	struct mt76_power_limits limits;
 
-	phy->sku_limit_en = true;
-	phy->sku_path_en = true;
 	for (i = 0; i < sband->n_channels; i++) {
 		struct ieee80211_channel *chan = &sband->channels[i];
 		u32 target_power = 0;
@@ -307,12 +305,7 @@ static void __mt7915_init_txpower(struct mt7915_phy *phy,
 		target_power = mt76_get_rate_power_limits(phy->mt76, chan,
 							  &limits,
 							  target_power);
-
-		/* MT7915N can not enable Backoff table without setting value in dts */
-		if (!limits.path.ofdm[0])
-			phy->sku_path_en = false;
-
-		target_power += path_delta;
+		target_power += nss_delta;
 		target_power = DIV_ROUND_UP(target_power, 2);
 		chan->max_power = min_t(int, chan->max_reg_power,
 					target_power);
@@ -399,10 +392,9 @@ mt7915_init_wiphy(struct mt7915_phy *phy)
 	if (!is_mt7915(&dev->mt76))
 		wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_STA_TX_PWR);
 
-	if (mt7915_eeprom_has_background_radar(phy->dev) &&
-	    (!mdev->dev->of_node ||
-	     !of_property_read_bool(mdev->dev->of_node,
-				    "mediatek,disable-radar-background")))
+	if (!mdev->dev->of_node ||
+	    !of_property_read_bool(mdev->dev->of_node,
+				   "mediatek,disable-radar-background"))
 		wiphy_ext_feature_set(wiphy,
 				      NL80211_EXT_FEATURE_RADAR_BACKGROUND);
 
@@ -712,27 +704,21 @@ mt7915_register_ext_phy(struct mt7915_dev *dev, struct mt7915_phy *phy)
 		mphy->macaddr[0] |= 2;
 		mphy->macaddr[0] ^= BIT(7);
 	}
-	ret = mt76_eeprom_override(mphy);
-	if (ret)
-		return ret;
+	mt76_eeprom_override(mphy);
 
 	/* init wiphy according to mphy and phy */
 	mt7915_init_wiphy(phy);
+
+#ifdef CONFIG_MTK_VENDOR
+	INIT_LIST_HEAD(&phy->csi.csi_list);
+	spin_lock_init(&phy->csi.csi_lock);
+	mt7915_vendor_register(phy);
+#endif
 
 	ret = mt76_register_phy(mphy, true, mt76_rates,
 				ARRAY_SIZE(mt76_rates));
 	if (ret)
 		return ret;
-
-	INIT_LIST_HEAD(&phy->csi.csi_list);
-	spin_lock_init(&phy->csi.csi_lock);
-	INIT_LIST_HEAD(&phy->csi.static_list);
-	spin_lock_init(&phy->csi.static_lock);
-	timer_setup(&phy->csi.csi_timer, mt7915_csi_timer_callback, 0);
-	timer_setup(&phy->csi.force_timer, mt7915_force_timer_callback, 0);
-	phy->csi.timer_interval_ms = 10;
-	phy->csi.force_interval = 10;
-	mt7915_vendor_register(phy);
 
 	ret = mt7915_thermal_init(phy);
 	if (ret)
@@ -947,7 +933,8 @@ mt7915_set_stream_he_txbf_caps(struct mt7915_phy *phy,
 
 	c = IEEE80211_HE_PHY_CAP2_NDP_4x_LTF_AND_3_2US;
 	if (!is_mt7915(&dev->mt76))
-		c |= IEEE80211_HE_PHY_CAP2_UL_MU_FULL_MU_MIMO;
+		c |= IEEE80211_HE_PHY_CAP2_UL_MU_FULL_MU_MIMO |
+		     IEEE80211_HE_PHY_CAP2_UL_MU_PARTIAL_MU_MIMO;
 	elem->phy_cap_info[2] |= c;
 
 	c = IEEE80211_HE_PHY_CAP4_SU_BEAMFORMEE |
@@ -1205,26 +1192,9 @@ void mt7915_set_stream_he_caps(struct mt7915_phy *phy)
 		_ieee80211_set_sband_iftype_data(band, data, n);
 	}
 }
-static void
-mt7915_csi_timer_cleanup(struct mt7915_phy *phy)
-{
-	struct mt7915_static_dev *entry, *tmp;
-	unsigned long flags;
 
-	del_timer_sync(&phy->csi.csi_timer);
-	del_timer_sync(&phy->csi.force_timer);
-
-	spin_lock_irqsave(&phy->csi.static_lock, flags);
-	list_for_each_entry_safe(entry, tmp, &phy->csi.static_list, list) {
-		list_del(&entry->list);
-		kfree(entry);
-	}
-	phy->csi.static_count = 0;
-	spin_unlock_irqrestore(&phy->csi.static_lock, flags);
-}
-
-static int
-mt7915_unregister_features(struct mt7915_phy *phy)
+#ifdef CONFIG_MTK_VENDOR
+static int mt7915_unregister_features(struct mt7915_phy *phy)
 {
 	struct csi_data *c, *tmp_c;
 
@@ -1237,10 +1207,10 @@ mt7915_unregister_features(struct mt7915_phy *phy)
 	}
 	spin_unlock_bh(&phy->csi.csi_lock);
 
-	mt7915_csi_timer_cleanup(phy);
 
 	return 0;
 }
+#endif
 
 static void mt7915_unregister_ext_phy(struct mt7915_dev *dev)
 {
@@ -1250,7 +1220,10 @@ static void mt7915_unregister_ext_phy(struct mt7915_dev *dev)
 	if (!phy)
 		return;
 
+#ifdef CONFIG_MTK_VENDOR
 	mt7915_unregister_features(phy);
+#endif
+
 	mt7915_unregister_thermal(phy);
 	mt76_unregister_phy(mphy);
 	ieee80211_free_hw(mphy->hw);
@@ -1262,6 +1235,10 @@ static void mt7915_stop_hardware(struct mt7915_dev *dev)
 	mt76_connac2_tx_token_put(&dev->mt76);
 	mt7915_dma_cleanup(dev);
 	tasklet_disable(&dev->mt76.irq_tasklet);
+
+#ifdef CONFIG_MTK_VENDOR
+	mt7915_unregister_features(&dev->phy);
+#endif
 
 	if (is_mt798x(&dev->mt76))
 		mt7986_wmac_disable(dev);
@@ -1297,21 +1274,15 @@ int mt7915_register_device(struct mt7915_dev *dev)
 
 	mt7915_init_wiphy(&dev->phy);
 
-	dev_info(dev->mt76.dev, "!!! MT7915 CSI DRIVER FEB-19-TEST !!!\n");
-
 #ifdef CONFIG_NL80211_TESTMODE
 	dev->mt76.test_ops = &mt7915_testmode_ops;
 #endif
 
+#ifdef CONFIG_MTK_VENDOR
 	INIT_LIST_HEAD(&dev->phy.csi.csi_list);
 	spin_lock_init(&dev->phy.csi.csi_lock);
-	INIT_LIST_HEAD(&dev->phy.csi.static_list);
-	spin_lock_init(&dev->phy.csi.static_lock);
-	timer_setup(&dev->phy.csi.csi_timer, mt7915_csi_timer_callback, 0);
-	timer_setup(&dev->phy.csi.force_timer, mt7915_force_timer_callback, 0);
-	dev->phy.csi.timer_interval_ms = 10;
-	dev->phy.csi.force_interval = 10;
 	mt7915_vendor_register(&dev->phy);
+#endif
 
 	ret = mt76_register_device(&dev->mt76, true, mt76_rates,
 				   ARRAY_SIZE(mt76_rates));
@@ -1359,9 +1330,6 @@ void mt7915_unregister_device(struct mt7915_dev *dev)
 	mt7915_unregister_ext_phy(dev);
 	mt7915_coredump_unregister(dev);
 	mt7915_unregister_thermal(&dev->phy);
-
-	mt7915_unregister_features(&dev->phy);
-
 	mt76_unregister_device(&dev->mt76);
 	mt7915_stop_hardware(dev);
 
